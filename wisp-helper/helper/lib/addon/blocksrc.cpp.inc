@@ -676,6 +676,7 @@ static Napi::Object srcMemory(Napi::Env env) {
 }
 
 static Napi::Value knownSignals(const Napi::CallbackInfo &info);  // known_ids.cpp.inc
+static Napi::Value findNames(const Napi::CallbackInfo &info);  // known_ids.cpp.inc
 static void sourceExports(Napi::Env env, Napi::Object exports) {
   g_onFree = srcFreed;
   if (const char *e = getenv("WCB_STREAM_WINDOW")) g_streamWindow = atoi(e) != 0;
@@ -683,6 +684,6 @@ static void sourceExports(Napi::Env env, Napi::Object exports) {
   const std::pair<const char *, Napi::Value (*)(const Napi::CallbackInfo &)> fns[] = {
     {"cacheLoad", cacheLoad}, {"cacheWindowCold", cacheWindowCold}, {"coldValueAt", coldValueAt}, {"coldValueNear", coldValueNear},
     {"searchScan", searchScan}, {"sourceCount", sourceCount}, {"sourceTrimAfterMB", sourceTrimAfterMB},
-    {"knownSignals", knownSignals}};
+    {"knownSignals", knownSignals}, {"findNames", findNames}};
   for (auto &f : fns) exports.Set(Napi::String::New(env, f.first), Napi::Function::New(env, f.second));
 }

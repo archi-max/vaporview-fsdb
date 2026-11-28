@@ -1,6 +1,6 @@
 // vscode-port: the dump format a trace suite runs on (FSDB first, then WCZ). Built on helpers.cjs
 // E2E_FORMAT = fsdb (default) | wcz | vcd; twins under E2E_FIXTURES_FMT_DIR; a missing twin throws.
-//   twinPath(vcd):  helpers' rule: the VCS-run twin (<rel>.vcs.<fmt>) when there is one, else the converted one.
+//   twinPath(vcd):  helpers' rule: the VCS-run twin (<rel>.sim.<fmt>) when there is one, else the converted one.
 //   sameTwin(vcd):  the twin converted from this VCD (<rel>.<fmt>: vcd2fsdb, then wcz; content-checked against it).
 //                   Trace tests whose expected chains come from the VCD's own values use this one: a VCS run of the
 //                   same sources is another simulation (other X propagation), so its exact chains differ.

@@ -16,7 +16,7 @@ import type { SourceLinkApi } from '../link';
 import type { WaveformViewerProvider } from '../../extension_core/viewer_provider';
 import type { VaporviewDocument } from '../../extension_core/document';
 
-type MarkerEvent = { uri: string; time: number };
+type MarkerEvent = { uri: string; time: number; markerType?: number };
 
 function flattenRows(items: any[], out: any[] = []): any[] {
   for (const it of items || []) {
@@ -68,7 +68,7 @@ export function viewerLink(provider: WaveformViewerProvider, markerEvent: vscode
       }
       return undefined;
     },
-    onMarkerSet: (listener) => markerEvent((e) => listener(e.uri, e.time)),
+    onMarkerSet: (listener) => markerEvent((e) => { if (e.markerType !== 1) { listener(e.uri, e.time); } }), // (an alt marker move is not the user moving the cycle)
   };
 }
 
@@ -227,6 +227,8 @@ export function registerWaveformDebugger(context: vscode.ExtensionContext, provi
     return addSignalBreakpoint(`${path.join('.')} ~ /${pattern}/${arg?.caseSensitive ? '' : 'i'} ${format}`, arg?.condition);
   });
 
+  /** Breakpoint ids the any-instance toggle removed itself (to re-add them marked): not a removal by the user. */
+  const ownRemovals = new Set<string>();
   // F9 in any instance of the module (a native line breakpoint marked "any instance").
   cmd('toggleLineBreakpointAnyInstance', async (arg?: { uri?: string; line?: number }) => {
     const ed = vscode.window.activeTextEditor;
@@ -235,18 +237,31 @@ export function registerWaveformDebugger(context: vscode.ExtensionContext, provi
     if (!uri || line === undefined) { return undefined; }
     const key = `${uri.toString()}#${line}`;
     const existing = vscode.debug.breakpoints.filter((b) => b instanceof vscode.SourceBreakpoint && b.location.uri.toString() === uri.toString() && b.location.range.start.line === line);
-    if (anyInstanceLines.has(key)) {
+    // (a key whose breakpoint was removed elsewhere, e.g. Remove All Breakpoints, is stale: this press adds it again)
+    if (anyInstanceLines.has(key) && existing.length) {
       anyInstanceLines.delete(key);
       vscode.debug.removeBreakpoints(existing);
       return false;
     }
     anyInstanceLines.add(key);
-    // Re-add so the adapter sees the line again with its new marking.
+    // Re-add so the adapter sees the line again with its new marking (the prune below skips this removal: its event can
+    // arrive before the re-added breakpoint is in vscode.debug.breakpoints)
+    for (const b of existing) { ownRemovals.add(b.id); }
     if (existing.length) { vscode.debug.removeBreakpoints(existing); }
     const old = existing[0] as vscode.SourceBreakpoint | undefined;
     vscode.debug.addBreakpoints([new vscode.SourceBreakpoint(new vscode.Location(uri, new vscode.Position(line, 0)), true, old?.condition)]);
     return true;
   });
+  // vscode-port: a line breakpoint removed elsewhere (Remove All Breakpoints, the gutter) drops its
+  // any-instance mark once no breakpoint is left on that line (the toggle's own re-add keeps it)
+  sub(vscode.debug.onDidChangeBreakpoints((e) => {
+    for (const b of e.removed) {
+      if (ownRemovals.delete(b.id) || !(b instanceof vscode.SourceBreakpoint)) { continue; }
+      const uri = b.location.uri.toString(), line = b.location.range.start.line;
+      const left = vscode.debug.breakpoints.some((x) => x instanceof vscode.SourceBreakpoint && x.location.uri.toString() === uri && x.location.range.start.line === line);
+      if (!left) { anyInstanceLines.delete(`${uri}#${line}`); }
+    }
+  }));
   cmd('chooseInstance', async (arg?: { uri?: string; line?: number; instance?: string }) => {
     const s = WaveformDebugSession.current;
     const ed = vscode.window.activeTextEditor;
@@ -294,6 +309,8 @@ export function registerWaveformDebugger(context: vscode.ExtensionContext, provi
       if (q.kind === 'driverPainted' && q.uri) { return driverHighlights.painted(q.uri); }
       if (q.kind === 'readsReset' && s) { s.engine.requested = new Set(); s.engine.readLog.length = 0; return true; }
       if (q.kind === 'readLog' && s) { return s.engine.readLog.slice(0, 200); }
+      if (q.kind === 'inlineReadDelay') { DebuggerEditor.readDelayMs = Number((q as any).ms) || 0; return true; } // vscode-port
+      if (q.kind === 'localsExpensiveAt') { (WaveformDebugSession as any).localsExpensiveAt = Number((q as any).n); return true; } // vscode-port
       if (q.kind === 'bpDelay') { WaveformDebugSession.bpDelayMs = Number((q as any).ms) || 0; if (typeof (q as any).wait === 'number') { WaveformDebugSession.pendingWaitMs = (q as any).wait; } return true; } // vscode-port
       if (q.kind === 'searchDelay') { DebugEngine.searchDelayMs = Number((q as any).ms) || 0; return true; } // vscode-port
       if (q.kind === 'searchNote') { if (typeof (q as any).ms === 'number') { WaveformDebugSession.searchNoteMs = (q as any).ms; } return WaveformDebugSession.searchNote; } // vscode-port

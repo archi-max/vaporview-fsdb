@@ -67,7 +67,7 @@ module.exports = keepDesign({
     console.log(`VALUESFOR ${format}: counter instances ${r1.instances.join(',')}; at ${t} u0.cnt=${want.u0} u1.cnt=${want.u1}; inline follows the choice`);
   },
 
-  // From the link side: dbg.vcs.fsdb lacks VCS port copies and assign nets (u1.en, en1,
+  // From the link side: dbg.sim.fsdb lacks VCS port copies and assign nets (u1.en, en1,
   // next, w0/w1). Inline values read: stored value, else the design through the signal's connection (the resolver
   // Trace shares, src/cmux/shared/port_resolve.ts; hover "via ..."), else a dim "no value" with the reason: never an
   // x and never "unavailable". WCZ (as converted) stores u1.en: the value is direct.

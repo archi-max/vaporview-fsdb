@@ -68,14 +68,30 @@ async function inlineMatches(uri, time, raw) {
   }, `inline state = ${ENUM[raw]} at ${time}`, 30000, 250);
 }
 
+// sourceLink.inlineValues defaults to cursorLine : values are drawn only on the cursor's line, so the shots put
+// the cursor on the `state_t state` line (revealed) and wait until that line's drawn text shows the state at the marker.
+async function cursorOnState(raw) {
+  const ed = await vscode.window.showTextDocument(await vscode.workspace.openTextDocument(dut), { viewColumn: vscode.ViewColumn.Beside, preserveFocus: true });
+  const p = await lineOf(dut, /state_t state/);
+  ed.selection = new vscode.Selection(p.line, 0, p.line, 0);
+  ed.revealRange(new vscode.Range(p.line, 0, p.line, 0), vscode.TextEditorRevealType.InCenterIfOutsideViewport);
+  return until(async () => {
+    const d = await vscode.commands.executeCommand('vaporview.sourceLink.getInlineValues', { uri: dut.toString(), drawn: true });
+    const row = ((d && d.texts) || []).find((x) => x.line === p.line);
+    return row && row.text.includes(ENUM[raw]) ? d : null;
+  }, `drawn inline text on the state line shows ${ENUM[raw]}`, 30000, 250);
+}
+
 module.exports = {
   'link-inline: inline values in dut.sv at the marker, then after a marker move (both themes)': async () => {
     if (!await available('link-inline')) { return; }
     const uri = await setup();
     const [[t1, v1], [t2, v2]] = await twoStates(uri);
     await inlineMatches(uri, t1, v1);
+    await cursorOnState(v1);
     await t.screenshotThemes('link-inline-a', { view: { fit: uri } });
     await inlineMatches(uri, t2, v2);
+    await cursorOnState(v2);
     await t.screenshotThemes('link-inline-b', { view: { fit: uri } });
   },
   'link-hover: the hover on state shows the member name and the raw value': async () => {
@@ -96,6 +112,7 @@ module.exports = {
     const uri = await setup();
     const [[t1, v1]] = await twoStates(uri);
     await inlineMatches(uri, t1, v1);
+    await cursorOnState(v1);
     await until(async () => (await t.texts('.value-display-item')).some((s) => s.includes(ENUM[v1])), 'value column shows the member');
     await t.screenshotThemes('link-enum', { view: { fit: uri } });
   },

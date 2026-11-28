@@ -1152,7 +1152,7 @@ export class WaveformViewerProvider implements vscode.CustomEditorProvider<Vapor
   private handleWebviewDrop(e: WebviewDropMessage) {
 
     const unknownUriList: vscode.Uri[] = [];
-    const netlistIdList: NetlistId[] = [];
+    let netlistIdList: NetlistId[] = [];
     const document = this.documentCollection.get(e.documentId);
     if (!document) {return;}
     if (!e.resourceUriList) {return;}
@@ -1189,6 +1189,12 @@ export class WaveformViewerProvider implements vscode.CustomEditorProvider<Vapor
     if (e.dropIndex || e.dropIndex === 0) {index = e.dropIndex;}
 
     if (document !== this.activeDocument) {return;}
+    // vscode-port: one dropped variable without values adds as a no-value row; a multi-drop skips them
+    if (netlistIdList.length > 1) {
+      const kept = netlistIdList.filter((id) => !(document.netlistIdTable[id] as {unavailable?: unknown} | undefined)?.unavailable);
+      if (kept.length < netlistIdList.length) { this.noteSkippedNoValues(document, netlistIdList.length - kept.length); }
+      netlistIdList = kept;
+    }
     document.renderSignals(netlistIdList, groupPath, index);
     // shift focus to the document if any signals were added
     if (netlistIdList.length > 0) {
@@ -1372,6 +1378,7 @@ export class WaveformViewerProvider implements vscode.CustomEditorProvider<Vapor
 
     const netlistVariables: NetlistItem[] = [];
     const netlistScopes: NetlistItem[] = [netlistItem];
+    let noValues = 0; // vscode-port: declared vars without values, skipped (said once below)
 
     while (netlistScopes.length > 0 && netlistVariables.length < maxChildren) {
 
@@ -1382,23 +1389,41 @@ export class WaveformViewerProvider implements vscode.CustomEditorProvider<Vapor
         if (element.contextValue === 'netlistVar' && document.filterNewSignals([element.netlistId]).length) {
           netlistVariables.push(element);
         }
+        else if (element.contextValue === 'netlistVarUnavailable' && document.filterNewSignals([element.netlistId]).length) {
+          noValues++;
+        }
         else if (element.contextValue === 'netlistScope' && recursive) {
           netlistScopes.push(element);
         }
       });
     }
 
-    this.filterAddSignalsInNetlist(netlistVariables, noWarning);
+    if (noValues && !noWarning) { this.noteSkippedNoValues(document, noValues); } // (not the quiet open-time auto-add)
+    // (a single variable here is still a bulk add: it must not pick up a no-value var)
+    this.filterAddSignalsInNetlist(netlistVariables, noWarning, true);
   }
 
-  public filterAddSignalsInNetlist(netlistElements: NetlistItem[], noWarning: boolean = false) {
+  /** vscode-port: a bulk add skipped `n` declared variables the file holds no values for: say so (they add one
+   *  at a time as "no value (reason)" rows). */
+  private noteSkippedNoValues(document: VaporviewDocument, n: number) {
+    const msg = `Skipped ${n} variable${n === 1 ? '' : 's'} without values in this file; add one on its own to show it as a "no value" row.`;
+    (document as unknown as {_handler?: {noteMessage?: (m: string) => void}})._handler?.noteMessage?.(msg);
+    void vscode.window.showInformationMessage(msg);
+  }
+
+  public filterAddSignalsInNetlist(netlistElements: NetlistItem[], noWarning: boolean = false, bulk = false) {
 
     const document = this.activeDocument;
     if (!document) {return;}
 
+    // vscode-port: a variable the file holds no values for ('netlistVarUnavailable') adds as a no-value row
+    // when it is the only one asked for (netlist click / inline "+"); bulk adds skip them and say how many.
+    const single = netlistElements.length === 1 && !bulk;
+    const unavailable = netlistElements.filter((element) => element.contextValue === 'netlistVarUnavailable');
     const elementList = document.filterNewSignals(netlistElements.filter((element) => { // vscode-port: shown rows don't count
-      return element.contextValue === 'netlistVar';
+      return element.contextValue === 'netlistVar' || (single && element.contextValue === 'netlistVarUnavailable');
     }).map((element) => element.netlistId));
+    if (!single && unavailable.length) { this.noteSkippedNoValues(document, unavailable.length); }
 
     if ((elementList.length > 48) && !noWarning) {
       // show warning message

@@ -58,10 +58,10 @@ static void computedNames() {
   g_crow.assign(g_cName.size(), CRow());
 }
 
-static double crss() {  // this process's resident bytes
+static double crss() {  // this process's resident bytes less file-backed ones (as the helper's bounds count them)
   FILE *f = fopen("/proc/self/statm", "r"); if (!f) return 0;
-  unsigned long size = 0, res = 0; const int n = fscanf(f, "%lu %lu", &size, &res); fclose(f);
-  return n == 2 ? (double)res * (double)sysconf(_SC_PAGESIZE) : 0;
+  unsigned long size = 0, res = 0, shared = 0; const int n = fscanf(f, "%lu %lu %lu", &size, &res, &shared); fclose(f);
+  return n == 3 ? (double)(res > shared ? res - shared : 0) * (double)sysconf(_SC_PAGESIZE) : 0;
 }
 static std::string mib(double b) { return std::to_string((long long)(b / 1048576.0)); }
 // The WISP_TEST_COMPUTED_* hooks are for the helper's own tests only (as WISP_TEST_MAX_ROWS). Each can only refuse or
@@ -136,6 +136,7 @@ static bool computedRows(const dblk::Hist &h, uint32_t bits, CRow &r, std::strin
   std::vector<uint8_t> allX(st, 0), last; bool haveLast = false;
   for (uint32_t k = 0; k < bits; k++) allX[k >> 3] |= (uint8_t)(1 << (k & 7));
   r.rows.clear(); r.nNorm = 0;
+  r.rows.t.reserve(h.size()); r.rows.off.reserve(h.size() + 1); r.rows.v.reserve(h.size() * (size_t)vlen);
   for (size_t i = 0; i < h.size(); i++) {
     if (h.width(i) != bits) { err = "computed width " + std::to_string(h.width(i)) + " vs declared " + std::to_string(bits); return false; }
     const uint8_t *p = h.planes(i);
@@ -201,6 +202,7 @@ static void computedPrepare(const std::vector<int64_t> &ids, uint64_t t0, uint64
   plantedThrow("run");
   const bool ok = run.run(names, t0, t1, out, true, "", [](const char *, const std::string &) {});
   g_cst.drops += run.drops; g_cst.rows += run.rows;
+  std::vector<size_t> conv;   // the answers to turn into served rows
   for (size_t j = 0; j < nk.size(); j++) {
     CRow &r = g_crow[nk[j]];
     if (!ok) { r.err = run.err; g_cst.refused++; continue; }
@@ -209,11 +211,27 @@ static void computedPrepare(const std::vector<int64_t> &ids, uint64_t t0, uint64
       r.err = a.why;
       if (r.err.compare(0, 39, "history over the per-history memory cap") == 0) r.err = "history over this request's memory room (" + std::to_string(wi.histCap >> 20) + " MiB; the helper's memory bound)";
       g_cst.refused++; continue; }
-    const auto &dc = g_decl.refused[g_cDecl[nk[j]]].decl; const uint32_t bits = (uint32_t)(std::llabs(dc.msb - dc.lsb) + 1);
-    std::string e;
-    if (!computedRows(a.h, bits, r, e)) { r.err = e; g_cst.refused++; continue; }
-    r.ok = true; r.n = a.rows; r.sha = a.sha; g_cst.ok++;
-    a.h = dblk::Hist();
+    conv.push_back(j);
+  }
+  // the rows of each computed name, names on the request's threads (each name's rows are its own)
+  std::vector<std::string> ce(nk.size()); std::vector<char> cok(nk.size(), 0); std::atomic<size_t> nx{0}; std::atomic<bool> oom{false};
+  auto work = [&] {
+    for (size_t q; (q = nx++) < conv.size() && !oom;) {
+      const size_t j = conv[q]; CRow &r = g_crow[nk[j]];
+      try {
+        const auto &dc = g_decl.refused[g_cDecl[nk[j]]].decl; const uint32_t bits = (uint32_t)(std::llabs(dc.msb - dc.lsb) + 1);
+        cok[j] = computedRows(out[j].h, bits, r, ce[j]); out[j].h = dblk::Hist();
+      } catch (const std::bad_alloc &) { oom = true; }
+    }
+  };
+  { const size_t nt = std::min<size_t>(wi.threads, conv.size()); std::vector<std::thread> T;
+    for (size_t t = 1; t < nt; t++) { try { T.emplace_back(work); } catch (const std::system_error &) { break; } }   // (fewer threads if one cannot start)
+    work(); for (auto &x : T) x.join(); }
+  if (oom) throw std::bad_alloc();
+  for (size_t j : conv) {
+    CRow &r = g_crow[nk[j]];
+    if (!cok[j]) { r.err = ce[j]; g_cst.refused++; continue; }
+    r.ok = true; r.n = out[j].rows; r.sha = out[j].sha; g_cst.ok++;
   }
   } catch (const std::bad_alloc &) { for (auto k : ks) { CRow &r = g_crow[k]; if (!r.ok) { r = CRow(); r.on = true; r.err = "out of memory computing this name"; } } recount();
   } catch (const std::exception &e) { for (auto k : ks) { CRow &r = g_crow[k]; r = CRow(); r.on = true; r.err = std::string("computed names: ") + e.what(); } recount(); }
@@ -228,8 +246,9 @@ static void computedPrepare(const std::vector<int64_t> &ids, uint64_t t0, uint64
 
 static uint64_t computedNRows(uint32_t k) { return k < g_crow.size() && g_crow[k].ok ? g_crow[k].rows.n() : 0; }
 static uint64_t computedT0(uint32_t k) { return computedNRows(k) ? g_crow[k].rows.t[0] : UINT64_MAX; }
-// after the window request: no computed values are served outside a window request (valueAt, count, edge, search)
-static void computedDone() { for (auto &r : g_crow) r = CRow(); }
+// after the window request: no computed values are served outside a window request (valueAt, count, edge, search);
+// a request that computed names gives the freed memory back (giveBack), so the next request's room is not shrunk by it
+static void computedDone() { bool any = false; for (auto &r : g_crow) { any |= r.on; r = CRow(); } if (any) giveBack(); }
 // the block-source view of computed signal k (its last prepared window)
 static const CRow *computedRow(uint32_t k, std::string &err) {
   if (k >= g_crow.size() || !g_crow[k].on) { err = "a computed signal answers window requests only"; return nullptr; }

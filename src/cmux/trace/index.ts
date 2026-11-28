@@ -453,7 +453,8 @@ export class TraceController {
       // instead of asking the user to choose one.
       const doc = arg && arg.quiet ? this.documentFor(arg.uri ? String(arg.uri) : undefined) : undefined;
       if (doc && !(await this.designArgs(doc, true).catch(() => null))) {
-        const r = { noValue: true, reason: 'notDumped', path: path0, noDesign: true };
+        // (the debugger's background reads ask with noDesignWhy: their reason names the missing design; vscode-port 0.1.1)
+        const r = arg.noDesignWhy ? { noValue: true, reason: 'notComputable', why: 'noDesign', path: path0, noDesign: true } : { noValue: true, reason: 'notDumped', path: path0, noDesign: true };
         return Object.assign(r, { text: noValueText(r) });
       }
       const { core, designPath, time } = await this.prepare(arg);
@@ -839,6 +840,7 @@ export function registerTrace(context: vscode.ExtensionContext, viewer: Waveform
     hlSoon(hlSel, 0);
   }));
   context.subscriptions.push(ViewerProviderClass.markerSetEventEmitter.event((e) => {
+    if (e && e.markerType === 1) { return; } // (the alt marker: the highlight follows the marker only)
     // (a marker event without a time, as a restored session or a save of the session sends: no time of its own, so the
     // viewer's marker counts (null when there is none: no active line); never Number(null) = 0, and never "no marker"
     // over a marker the viewer has (CVA6: a save between the marker and the cursor left the highlight with no time))
@@ -882,7 +884,7 @@ export function registerTrace(context: vscode.ExtensionContext, viewer: Waveform
     reg('vaporview.e2e.traceInvariants', () => { if (!controller) { return []; } const v = controller.invariantViolations.splice(0); return v; });
     reg('vaporview.e2e.traceResolveMissing', (on: boolean) => { TraceCore.resolveMissing = !!on; c().resetCores(); return true; });
     reg('vaporview.e2e.tracePanel', (q: Json) => c().panel.e2e(q));
-    reg('vaporview.e2e.traceReset', () => { c().resetCores(); return true; });
+    reg('vaporview.e2e.traceReset', () => { c().resetCores(); c().noDesignOffer = null; return true; });
     reg('vaporview.e2e.traceDropDesigns', () => { c().resetCores(); c().dropDesigns(); return true; });
     reg('vaporview.e2e.traceWholeHistory', (on: boolean) => { TraceController.wholeHistory = !!on; c().resetCores(); return true; });
     reg('vaporview.e2e.traceQueryDelay', (ms: number) => { WispTraceSource.delayMs = Math.max(0, Number(ms) || 0); return true; });

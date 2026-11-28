@@ -1,0 +1,39 @@
+$version
+	Icarus Verilog
+$end
+$timescale
+	1s
+$end
+$scope module tb_s $end
+$var reg 1 ! bank_be $end
+$var reg 8 " bank_wdata [7:0] $end
+$scope module u_mid $end
+$scope begin gen_cut[0] $end
+$scope module u_leaf $end
+$upscope $end
+$upscope $end
+$scope begin gen_cut[1] $end
+$scope module u_leaf $end
+$upscope $end
+$upscope $end
+$scope begin p_align $end
+$upscope $end
+$scope begin p_part $end
+$upscope $end
+$upscope $end
+$upscope $end
+$enddefinitions $end
+$dumpall
+$end
+#0
+$dumpvars
+b0 "
+0!
+$end
+#10
+1!
+b1011010 "
+#20
+0!
+b111100 "
+#30

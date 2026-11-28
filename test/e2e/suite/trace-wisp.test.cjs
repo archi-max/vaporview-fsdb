@@ -315,10 +315,13 @@ module.exports = require('./trace-settings-guard.cjs').keepTraceSettings({
   // VCS-vs-Icarus parity is gated; a known simulator difference goes here by run name with its reason,
   // e.g. 'a trace to root dout@60': 'VCS settles … one delta earlier'. Empty: all 4 runs matched on FSDB and WCZ.
   'Trace on the simulator-written FSDB or WCZ (VCS run of a and p; default and outsideWrites none): windowed reads give the same answers as whole histories of the same file': async () => {
-    // trace proven on a real simulator dump. No Icarus expectations: on the same .vcs.<fmt> file, the chain
+    // trace proven on a real simulator dump. No Icarus expectations: on the same .sim.<fmt> file, the chain
     // through the windowed helper queries (WispTraceSource) must equal the chain from whole signal histories read
     // through the same helper (WispWholeHistorySource, as tracing reads a VCD). Engine vs engine on the real dump.
     if (!(await ready('trace on the VCS-run twin'))) { return; }
+    if (!['a', 'p'].every((n) => require('./helpers.cjs').twinPath(CASES[n].vcd).endsWith('.sim.' + FORMAT))) {
+      console.log(`SKIP trace on the VCS-run twin: no <rel>.sim.${FORMAT} twin of a and p under E2E_FIXTURES_FMT_DIR`); return;
+    }
     const h = require('./helpers.cjs');
     const sameTwinOf = (name) => fmt.sameTwin(CASES[name].vcd);
     const runs = [
@@ -335,7 +338,7 @@ module.exports = require('./trace-settings-guard.cjs').keepTraceSettings({
       await w.setSetting('wisp.outsideWrites', ow);
       for (const [name, what, run, view] of runs) {
         const file = h.twinPath(CASES[name].vcd);
-        assert.ok(file.endsWith('.vcs.' + FORMAT), `a VCS-run twin of ${name}: ${file}`);
+        assert.ok(file.endsWith('.sim.' + FORMAT), `a VCS-run twin of ${name}: ${file}`);
         await design(name);
         const uri = String(await open(vscode.Uri.file(file)));
         if (ow) { const ws = await w.wispState(uri); assert.ok(ws && ws.outsideWrites === 'none', 'opened with outsideWrites none: ' + JSON.stringify(ws && { ow: ws.outsideWrites, computed: ws.computed })); }

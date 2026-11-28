@@ -6,6 +6,7 @@ import { registerVaporviewCommands } from './commands';
 import { WaveformViewerProvider, VaporviewDocumentCollection } from './viewer_provider';
 import { WCPServer } from './wcp_server';
 import { registerE2EHook } from './e2e/hook'; // vscode-port
+import { reopenStartupDumpTabs } from './cold_open'; // vscode-port
 import { checkUpstreamClash } from '../cmux/upstream_clash'; // vscode-port
 import { registerWaveformDebugger } from '../cmux/dap/index'; // vscode-port P4: waveform debugger (DAP)
 import { registerSourceLink } from '../cmux/link'; // vscode-port: P5 editor <-> waveform link
@@ -53,6 +54,10 @@ export async function activate(context: vscode.ExtensionContext): Promise<Vaporv
       supportsMultipleEditorsPerDocument: false,
     }
   );
+
+  // vscode-port: `code run.fsdb` on a starting window opened the dump as text before activation;
+  // reopen those tabs in the viewer now that the provider is registered (cold_open.ts)
+  void reopenStartupDumpTabs(context, (m) => outputLog.info(m));
 
   // Initialize WCP Server
   const wcpServer = new WCPServer(viewerProvider, context);

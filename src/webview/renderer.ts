@@ -32,6 +32,37 @@ function clipCanvas(ctx: CanvasRenderingContext2D, signalItem: NetlistVariable |
   ctx.clearRect(0, 0, viewerWidth, canvasHeight);
 }
 
+// vscode-port: a declared variable with no values in the file: a dashed midline and "no value (<reason>)" at
+// the left of the visible span, in the disabled text colour. Never drawn as x.
+export function drawNoValueRow(item: NetlistVariable, reason: string) {
+  const ctx = viewport.waveformsCanvas;
+  if (!ctx) {return;}
+  const rowHeight    = item.rowHeight * styles.rowHeight;
+  const canvasHeight = rowHeight - (styles.rowPadding * 2);
+  const text         = 'no value (' + reason + ')';
+  ctx.save();
+  clipCanvas(ctx, item, canvasHeight, viewport.viewerWidth);
+  ctx.globalAlpha  = 0.6;
+  ctx.strokeStyle  = styles.textColor;
+  ctx.setLineDash([4, 4]);
+  ctx.beginPath();
+  ctx.moveTo(0, canvasHeight / 2 + 0.5);
+  ctx.lineTo(viewport.viewerWidth, canvasHeight / 2 + 0.5);
+  ctx.stroke();
+  ctx.setLineDash([]);
+  ctx.globalAlpha  = 1;
+  ctx.font         = 'italic ' + styles.fontStyle;
+  ctx.textBaseline = 'middle';
+  ctx.textAlign    = 'left';
+  const w = ctx.measureText(text).width;
+  ctx.fillStyle    = styles.backgroundColor;
+  ctx.fillRect(4, 0, w + 8, canvasHeight);
+  ctx.fillStyle    = styles.textColor;
+  ctx.fillText(text, 8, canvasHeight / 2 + 1);
+  ctx.restore();
+  item.noValueText = text;
+}
+
 export function setRenderBounds(netlistData: NetlistVariable | CustomVariable, waveformData: WaveformData) {
 
   // find the closest timestamp to timeScrollLeft

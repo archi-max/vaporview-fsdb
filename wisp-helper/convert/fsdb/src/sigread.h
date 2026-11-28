@@ -425,6 +425,8 @@ class File {
   const std::vector<Var>& vars() const { return vars_; }
   // empties the decoded-block cache (blocks decode again on their next use); -> the bytes it held
   size_t drop_cache() { std::lock_guard<std::mutex> g(mu_); const size_t b = cached_; cache_.clear(); cached_ = 0; return b; }
+  // the file's resident pages given back (a read-only private map: a later read faults them in again from the file)
+  void drop_pages() const { if (map_ && map_ != MAP_FAILED && n_) madvise(map_, n_, MADV_DONTNEED); }
   // the compact open's name table (nullptr otherwise) and var k's full name in either form
   const Names* names() const { return compact_ ? &names_ : nullptr; }
   Names* names_mut() { return compact_ ? &names_ : nullptr; }  // (a reader may add its own paths and strings; the slots stay)

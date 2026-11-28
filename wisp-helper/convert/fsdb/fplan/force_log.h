@@ -21,6 +21,12 @@ namespace forcelog {
 // The planner's claim block when the force log lists forced or deposited nets (fplan.cpp R_CLAIM_FORCED). The merge
 // (run_plan_threaded.cpp) lifts exactly this block for a side file bound to the same log, so both use this one text.
 inline constexpr const char* CLAIM_FORCED = "port copy: values not linked yet; computed values refused: the force log lists forced or deposited nets in this file";
+// The planner's claim block when a port copy in this file has its own stream and no force log was given (fplan.cpp R_CLAIM_OWN).
+// With the per-name own-stream rule (FSDB2WCZ_OWN_STREAMS=per-name) the merge lifts exactly this block for a side file bound
+// to the same own-stream list (fplan --own-streams-out), so both use this one text.
+inline constexpr const char* CLAIM_OWN = "port copy: values not linked yet; computed values refused: a port copy in this file has its own stream and no force log was given (a force or deposit is possible)";
+// The own-stream list (fplan --own-streams-out): its first line; then one value id per line, ascending.
+inline constexpr const char* OWN_STREAMS_MAGIC = "FPLAN-OWNSTREAMS 1";
 
 struct Target { std::string id, target, section, module, file; int line = 0; };
 struct Event { std::string id, kind; uint64_t time = 0; int line = 0; };

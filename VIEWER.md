@@ -241,14 +241,17 @@ To set which signal will be the WaveDrom Clock, right click on the signal you wi
 # Debug mode
 
 VaporView FSDB can step through a waveform like a program. Open a dump and run **Debug This Waveform** (F5 in the
-viewer, or the button in the editor title bar). The session stops at the marker's cycle (or the first cycle) and
-shows the stopped line in the SystemVerilog source when the design is set up (see Set up tracing in the README).
-**Stop Debugging the Waveform** ends it.
+viewer, or the button in the editor title bar). The session stops at the marker's cycle (or the first cycle). When
+the design is set up (see Set up tracing in the README), the SystemVerilog source shows the stopped line after the
+first step or breakpoint hit; at the first stop, and at any stop without the design, Call Stack shows the waveform
+file instead. **Stop Debugging the Waveform** ends it.
 
 ## Moving through cycles
 
 - **Step:** F10 steps one cycle forward, Ctrl+F10 (Cmd+F10 on macOS) one cycle back.
 - **Continue:** F5 runs to the next cycle where a breakpoint holds; Ctrl+F6 (Cmd+F6) runs back to the previous one.
+  With no breakpoint enabled, F5 plays instead (from the first cycle when the marker is on the last one), and Ctrl+F6
+  says "No breakpoint is enabled".
 - **First / last cycle:** Ctrl+Shift+F6 / Ctrl+F11 (Cmd+Shift+F6 / Cmd+F11).
 - **Play:** Ctrl+F7 (Cmd+F7), or Play in the debug toolbar, moves the marker a cycle at a time and stops at the next
   breakpoint hit. Ctrl+F8 / Ctrl+Shift+F8 play faster / slower; the launch option `rate` sets cycles per second.
@@ -259,7 +262,9 @@ shows the stopped line in the SystemVerilog source when the design is set up (se
 ## Breakpoints
 
 - **On a signal:** right-click a row and choose **Break When Changes**, **Break When Equals…** or **Break When Text
-  Matches…** (also in the command palette).
+  Matches…** (also in the command palette). Text Matches looks at the row's text in its current value format: an
+  enum row shown in hexadecimal matches its hex value, not the member name; enum names on rows need slang-server (see
+  the README).
 - **By name:** in the Breakpoints view, add a function breakpoint: `top.sig` (any change), `top.sig == value`, or
   `top.sig ~ /regex/ format`.
 - **On a source line:** F9 on a line of the design. It holds in the cycles where the signals that line assigns

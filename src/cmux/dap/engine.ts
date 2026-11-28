@@ -175,7 +175,7 @@ export function timesOf(changes: Series, width: number, kind: string, pattern?: 
   return out;
 }
 
-export type Evaluation = { value?: string; width?: number; bits?: string; decimal?: string; raw?: any; error?: string; message?: string };
+export type Evaluation = { value?: string; width?: number; bits?: string; decimal?: string; raw?: any; error?: string; message?: string; noValue?: NoValue };
 
 const EXPR_MESSAGES: Record<string, string> = {
   syntax: 'syntax error', unknownName: 'unknown name %s', tooLong: 'expression too long', tooManySignals: 'too many signals',
@@ -361,7 +361,7 @@ export class DebugEngine {
     const meta = await this.data.find(path);
     if (meta && await this.hasDumpValues(meta)) { return false; }
     const fail = (r: NoValue) => { bp.times = null; bp.problem = `cannot evaluate: ${pathKey(path)} has no value (${noValueShown(r).replace(/^no value \((.*)\)$/, "$1")})`; return true; };
-    // the dumped leaves: follow each "via" (port connection / continuous assign) to signals with dump values, depth <= 6
+    // the dumped leaves: follow each "via" (port connection / continuous assign / always_comb) to signals with dump values, depth <= 6
     const leaves: string[][] = [];
     const seen = new Set<string>([pathKey(path)]);
     let level: string[][] = [path];
@@ -373,7 +373,7 @@ export class DebugEngine {
         this.designReads++;
         const r = await this.resolveMissing(p, 0);
         if (isNoValue(r)) { return fail(r); }
-        for (const v of r.via.replace(/ \((port connection|continuous assign)\)$/, '').split(', ')) {
+        for (const v of r.via.replace(/ \((port connection|continuous assign|always_comb)\)$/, '').split(', ')) {
           const vp = v.trim().replace(/\[[^\]]*\]$/, '').split('.');
           if (vp.length && !seen.has(pathKey(vp))) { seen.add(pathKey(vp)); next.push(vp); }
         }
@@ -718,7 +718,8 @@ export class DebugEngine {
         const values = await this.readAt(metas, time);
         // a name with no value is never evaluated as x
         const none = values.findIndex((x) => isNoValue(x));
-        if (none >= 0) { return { error: 'noValue', message: `cannot evaluate: ${pathKey(metas[none].path)} has no value` }; }
+        // (vscode-port, 0.1.1: with its reason, as a breakpoint condition says it; the hover shows the reason alone)
+        if (none >= 0) { const nv = values[none] as NoValue; return { error: 'noValue', noValue: nv, message: `cannot evaluate: ${pathKey(metas[none].path)} has no value (${noValueShown(nv).replace(/^no value \((.*)\)$/, "$1")})` }; }
         const byPath = new Map<string, string>(metas.map((m, i) => [pathKey(m.path), (values[i] as { bits: string }).bits]));
         const env = (path: string[]) => {
           const v = vars.get(JSON.stringify(path));

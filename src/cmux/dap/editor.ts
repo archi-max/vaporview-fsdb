@@ -13,9 +13,18 @@ import { valueBits, valueIn, pathKey, type SignalMeta } from './wave-data';
 import { type DebugValue, noValueShown } from './engine';
 import { isNoValue } from '../shared/port_resolve'; // vscode-port 
 import { withReadingNote } from './reading-note'; // vscode-port #13
+import { scopeLinesAbove } from './sticky-scope'; // vscode-port task #11
 
 export const SV_LANGUAGES = ['verilog', 'systemverilog'];
 export const isSvDocument = (d: vscode.TextDocument) => SV_LANGUAGES.includes(d.languageId) || /\.(sv|svh|v|vh)$/i.test(d.fileName);
+
+async function stickyScopeLines(editor: vscode.TextEditor): Promise<number[]> {
+  const cfg = vscode.workspace.getConfiguration('editor', editor.document);
+  const top = editor.visibleRanges.length ? editor.visibleRanges[0].start.line : 0;
+  if (!cfg.get<boolean>('stickyScroll.enabled') || top === 0) { return []; }
+  const folds = await Promise.resolve(vscode.commands.executeCommand<vscode.FoldingRange[]>('vscode.executeFoldingRangeProvider', editor.document.uri)).catch(() => undefined);
+  return scopeLinesAbove(editor.document.getText().split(/\r?\n/), top, cfg.get<number>('stickyScroll.maxLineCount', 5), folds || []);
+}
 
 // vscode-port drivers are a thin left bar (with "drives <signal>" hovers) on lines that drove a signal that changed
 // this cycle, never on VS Code's paused line, which alone keeps the stack-frame highlight; no boxes on changed names and
@@ -37,6 +46,8 @@ export class DebuggerEditor implements vscode.InlineValuesProvider {
   private paintSeq = 0;
   private scrollTimer: ReturnType<typeof setTimeout> | undefined;
   /** "stoppedLine" (default): values on the paused line only; "all": every visible line; "off". */
+  /** e2e : the stopped line's dump read waits this long first (a big FSDB's slow first touch). */
+  static readDelayMs = 0;
   static mode(): 'stoppedLine' | 'all' | 'off' {
     const m = vscode.workspace.getConfiguration('vaporview.debug').get<string>('inlineValues', 'stoppedLine');
     return m === 'all' || m === 'off' ? m : 'stoppedLine';
@@ -59,7 +70,7 @@ export class DebuggerEditor implements vscode.InlineValuesProvider {
         if (DebuggerEditor.mode() !== 'all' || !isSvDocument(e.textEditor.document)) { return; }
         clearTimeout(this.scrollTimer); this.scrollTimer = setTimeout(() => this.repaintValues(), 150);
       }),
-      vscode.workspace.onDidChangeConfiguration((e) => { if (e.affectsConfiguration('vaporview.debug.inlineValues')) { this.repaintValues(); } }),
+      vscode.workspace.onDidChangeConfiguration((e) => { if (e.affectsConfiguration('vaporview.debug.inlineValues') || e.affectsConfiguration('editor.stickyScroll')) { this.repaintValues(); } }),
       vscode.window.onDidChangeVisibleTextEditors(() => { if (WaveformDebugSession.current) { void this.refresh(WaveformDebugSession.current); } }),
       vscode.window.onDidChangeTextEditorSelection((e) => this.followCursor(e.textEditor)),
       vscode.languages.registerInlineValuesProvider([{ language: 'verilog' }, { language: 'systemverilog' }, { pattern: '**/*.{sv,svh,v,vh}' }], this),
@@ -192,6 +203,10 @@ export class DebuggerEditor implements vscode.InlineValuesProvider {
       const uri = editor.document.uri.toString();
       const f = this.frameLineIn(uri);
       const ranges: Array<[number, number]> = mode === 'all' ? editor.visibleRanges.map((r) => [r.start.line, r.end.line]) : f >= 0 ? [[f, f]] : [];
+      // vscode-port: the sticky-scroll header draws the scope lines above the viewport (module,
+      // always_ff, case). They are outside visibleRanges, so "all" painted none of them: the header showed those lines
+      // bare while the lines below had values. Paint them too (the same values a line has when scrolled into view).
+      if (mode === 'all') { for (const l of await stickyScopeLines(editor)) { ranges.push([l, l]); } }
       const rows: Array<{ line: number; text: string; reasons?: string[] }> = [];
       for (const [a, b] of ranges) {
         const reasons: Array<{ line: number; text: string }> = [];
@@ -269,6 +284,7 @@ export class DebuggerEditor implements vscode.InlineValuesProvider {
     }
     // The dump's values first, then the design reads: a first design read starts Trace's model build, which shares the
     // helper; started first, the dump read queued behind it (CVA6 FSDB inline 15 s -> 105 s).
+    if (DebuggerEditor.readDelayMs && metas.length) { await new Promise((r) => setTimeout(r, DebuggerEditor.readDelayMs)); } // (e2e)
     const values = metas.length ? await withReadingNote(metas.length, s.engine.readAtQuick(metas, s.time ?? 0)) : [];
     // vscode-port a signal that changed this cycle shows previous→now (the cycle that ends at the marker)
     const prevTime = s.lastStop && s.lastStop.time === s.time ? s.lastStop.previousTime : null;

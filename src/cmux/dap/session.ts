@@ -145,7 +145,7 @@ export class WaveformDebugSession extends InlineAdapter {
       }
       case 'threads': return { threads: [{ id: 1, name: 'cycle' }] };
       case 'stackTrace': return this.stackTrace();
-      case 'scopes': return { scopes: [{ name: 'Locals', presentationHint: 'locals', variablesReference: VARS_LOCALS, expensive: false }] };
+      case 'scopes': return { scopes: [{ name: 'Locals', presentationHint: 'locals', variablesReference: VARS_LOCALS, expensive: await this.localsExpensive() }] };
       case 'variables': return { variables: await this.variables(args.variablesReference) };
       case 'evaluate': return this.evaluateRequest(args);
       // The stopped event follows the response.
@@ -604,6 +604,12 @@ export class WaveformDebugSession extends InlineAdapter {
         WaveformDebugSession.onFrame.fire({ path: loc.file, line: loc.line - 1 });
       } else {
         frame.name += ` (${pathKey(sig)})`;
+        // vscode-port: a frame without a source is never focused (Call Stack without a selected
+        // row; Locals / Watch "not available" until a click): the waveform, as a step stop without an SV editor has
+        const wave = vscode.Uri.parse(this.uri);
+        frame.source = { name: wave.path.split('/').pop(), path: wave.fsPath };
+        frame.line = 1;
+        frame.column = 1;
       }
       return { stackFrames: [frame], totalFrames: 1 };
     }
@@ -698,11 +704,44 @@ export class WaveformDebugSession extends InlineAdapter {
   static searchNote = '';
   static searchNoteMs = 2000;
 
+  /** vscode-port: an instance with more signals than this, in a dump read through the helper (FSDB / WCZ), is
+   *  an expensive scope: VS Code shows Locals collapsed and reads them when the user expands it (CVA6's first Locals
+   *  read: 1.4-13 s). */
+  static localsExpensiveAt = 100;
+  /** How long Locals let the stopped line's values go first (; was up to 15 s behind a slow first read). */
+  static valuesFirstMaxMs = 250;
+  private async localsExpensive(): Promise<boolean> {
+    try {
+      const scope = this.scope();
+      if (!scope || !(this.data as any).windowed || (this.data as any).hasWindowed === false) { return false; }
+      if (this.varsDone && this.varsDone.key === this.varsKey(scope)) { return false; } // (read already)
+      const n = (await this.data.children(scope)).filter((c) => c.kind === 'var').length;
+      return n > WaveformDebugSession.localsExpensiveAt;
+    } catch { return false; }
+  }
+
+  /** vscode-port: one Locals read per scope and time (VS Code and a watch / test asking together, or again). */
+  private varsInFlight = new Map<string, Promise<any[]>>();
+  private varsDone: { key: string; out: any[] } | null = null;
+  private varsKey(scope: string[]) { return `${pathKey(scope)}@${this.time ?? 0}#${this.data?.generation ?? 0}`; }
   private async variables(ref: number) {
     const scope = ref === VARS_LOCALS ? this.scope() : this.refs.get(ref);
     if (!scope) { return []; }
+    const key = this.varsKey(scope);
+    if (this.varsDone && this.varsDone.key === key) { return this.varsDone.out; }
+    const going = this.varsInFlight.get(key);
+    if (going) { return going; }
+    const p = this.readVariables(ref, scope).then((out) => {
+      if (this.varsKey(scope) === key) { this.varsDone = { key, out }; }
+      return out;
+    }).finally(() => this.varsInFlight.delete(key));
+    this.varsInFlight.set(key, p);
+    return p;
+  }
+
+  private async readVariables(ref: number, scope: string[]) {
     const gate = WaveformDebugSession.valuesFirst;
-    if (ref === VARS_LOCALS && gate) { await Promise.race([gate.catch(() => undefined), new Promise((r) => setTimeout(r, 15000))]); }
+    if (ref === VARS_LOCALS && gate) { await Promise.race([gate.catch(() => undefined), new Promise((r) => setTimeout(r, WaveformDebugSession.valuesFirstMaxMs))]); }
     const time = this.time ?? 0;
     const out: any[] = [];
     const children = await this.data.children(scope);
@@ -738,7 +777,9 @@ export class WaveformDebugSession extends InlineAdapter {
     if (this.portCache.size > 4096) { this.portCache.clear(); }
     let r: PortValue;
     try {
-      const x: any = await vscode.commands.executeCommand('vaporview.trace.resolvePortValue', { uri: this.uri, designPath: pathKey(path), time });
+      // quiet: a background read never asks for the design mid-session ("Choose the design first"); with none set up
+      // the reason says so (vscode-port, 0.1.1)
+      const x: any = await vscode.commands.executeCommand('vaporview.trace.resolvePortValue', { uri: this.uri, designPath: pathKey(path), time, quiet: true, noDesignWhy: true });
       r = x && typeof x.value === 'string' && typeof x.via === 'string' ? { value: x.value, via: x.via, dumped: false }
         : isNoValue(x) ? x : { noValue: true, reason: 'notDumped', path: pathKey(path) };
     } catch { r = { noValue: true, reason: 'notDumped', path: pathKey(path) }; }
@@ -785,7 +826,11 @@ export class WaveformDebugSession extends InlineAdapter {
     const text = String(args.expression || '').trim();
     const r = await this.engine.evaluate(text, this.scope(), this.time ?? 0);
     if (r.error) {
-      if (args.context === 'hover') { throw new Error(''); }
+      // a hover on a name that is not a signal stays silent; a known signal with no value shows why (vscode-port, 0.1.1)
+      if (args.context === 'hover') {
+        if (r.error === 'noValue' && r.noValue) { return { result: noValueShown(r.noValue), variablesReference: 0 }; }
+        throw new Error('');
+      }
       throw new Error(r.message || r.error);
     }
     return { result: args.context === 'hover' || args.context === 'watch' ? r.value : `${r.value}  (${r.decimal})`, variablesReference: 0, type: `${r.width} bits` };

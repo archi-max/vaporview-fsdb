@@ -1,7 +1,9 @@
+// SPDX-License-Identifier: MIT
 #if defined(__GLIBC__)
 #include <malloc.h>
+#elif defined(__APPLE__)
+#include <malloc/malloc.h>
 #endif
-// SPDX-License-Identifier: MIT
 // ---- direct source: an FSDB file read in place through sigread (no conversion) ----
 //
 // At open: the planner's plan with the converter's per-stream refusals (sigread::File::open, converter_refusals), and a
@@ -21,6 +23,7 @@
 #include <set>
 #include <sstream>
 #include <thread>
+#include <system_error>
 #include <sched.h>
 #include <unistd.h>
 
@@ -28,6 +31,34 @@ namespace dsrc {
 // (src/main.cpp gives an open error with this prefix the reply code fileRefused)
 static const std::string FILE_REFUSED = "this FSDB file cannot be read directly: ";
 static std::unique_ptr<sigread::File> g_file;
+// Freed memory goes back to the OS after the open, after the whole-file check and after each computed window: the
+// allocator keeps what the planner, the check and the window workers freed, which counts against the memory room of
+// the next request (malloc_trim on glibc, malloc_zone_pressure_relief on macOS; nothing elsewhere).
+static std::atomic<uint64_t> g_giveBacks{0};
+static void giveBack() {
+#if defined(__GLIBC__)
+  malloc_trim(0);
+#elif defined(__APPLE__)
+  malloc_zone_pressure_relief(nullptr, 0);
+#endif
+  g_giveBacks++;
+}
+// The plan-size refusal as the helper gives it: the converter's text, then the one setting that raises both the
+// planner's and the reader's cap here (RUN_PLAN_BUDGET_MB), with the value the plan size found needs.
+static std::string planCapHint(const std::string &e) {
+  const bool base = e.find("plan: text size limit") != std::string::npos, total = e.find("plan3: text size limit") != std::string::npos;
+  if (!base && !total && e.find("plan byte limit") == std::string::npos) return e;
+  uint64_t need = 0; const size_t p = e.find("plan needs ");
+  if (p != std::string::npos) need = strtoull(e.c_str() + p + 11, nullptr, 10);
+  const char *f = getenv("FPLAN_MAX_PLAN_BYTES"), *r = getenv("RUN_PLAN_MAX_PLAN_BYTES");
+  const std::string unset = (f || r) ? " with FPLAN_MAX_PLAN_BYTES and RUN_PLAN_MAX_PLAN_BYTES unset (a byte count replaces the budget's cap)" : "";
+  const uint64_t mb = need ? std::max<uint64_t>(plancap::BUDGET_MIN_MB, (need + (1u << 20) - 1) >> 20) : 0;
+  std::string h;
+  if (!need) h = "RUN_PLAN_BUDGET_MB of at least the plan size in MiB (up to " + std::to_string(plancap::BUDGET_MAX_MB) + ")" + unset + " raises both the planner's and the reader's cap";
+  else if (mb > plancap::BUDGET_MAX_MB) h = "the plan is over the largest RUN_PLAN_BUDGET_MB (" + std::to_string(plancap::BUDGET_MAX_MB) + "); FPLAN_MAX_PLAN_BYTES and RUN_PLAN_MAX_PLAN_BYTES both set to at least " + std::to_string(need) + " raise the two caps";
+  else h = "RUN_PLAN_BUDGET_MB=" + std::to_string(mb) + (base ? " or more (the plan's size before its per-signal part)" : "") + unset + " raises both the planner's and the reader's cap";
+  return e + "; on this helper " + h;
+}
 static sigread::wczform::Declarations g_decl;  // after open: typed only (the dict holds the rest)
 static sigread::Names g_namesOwn;               // the names table of a verified (full) open; a lazy open uses the File's own
 static sigread::Names *g_N = nullptr;
@@ -225,7 +256,7 @@ static bool open(const std::string &file, std::string &err, bool outsideNone = f
   g_file = g_lazy ? sigread::File::open_lazy(file, err, cache, (int)workThreads(), lo, /*compact=*/true)
                   : sigread::File::open(file, err, cache, (int)workThreads(), /*converter_refusals=*/true, lo);
   if (g_file) { g_N = g_file->names_mut(); if (!g_N) { if (sigread::wczform::names_from(*g_file, g_namesOwn, err)) g_N = &g_namesOwn; else g_file.reset(); } }
-  if (!g_file || !sigread::wczform::declarations(*g_file, *g_N, g_decl, err)) { g_file.reset(); g_N = nullptr; err = FILE_REFUSED + err; return false; }
+  if (!g_file || !sigread::wczform::declarations(*g_file, *g_N, g_decl, err)) { g_file.reset(); g_N = nullptr; err = FILE_REFUSED + planCapHint(err); giveBack(); return false; }
 
   const auto &V = g_file->vars();
   for (const auto &v : V)  // the converter's limit on a stored signal's width (it refuses the whole file)
@@ -245,6 +276,7 @@ static bool open(const std::string &file, std::string &err, bool outsideNone = f
   g_on = true;
   if (g_lazy && g_vstart != 0) { std::lock_guard<std::mutex> l(g_vm); g_vstate = 4; g_verr.clear(); g_vdone = 0; g_vms = 0; g_vcpu = 0; g_vthreads = workThreads(); }
   else startVerify();  // (lazy too: in the background, values do not wait for it)
+  giveBack();
   return true;
 }
 
@@ -308,17 +340,29 @@ static bool checkSignal(uint32_t i, uint64_t &kept, std::string &e) {
 // The whole-file check: checkSignal over every stored bit signal (the first failure refuses the file). Started at open in
 // scan mode; on demand (verify) in lazy mode.
 static void setBad(uint32_t i, const std::string &why);
+// The dump's pages the check has read stay resident in its mapping unless given back. While the check runs, every 64
+// signals one thread looks at the file-backed resident bytes (statm shared) and gives the pages back when they pass
+// WISP_CHECK_FILE_MB (default 256; 0 = never during the check); they are given back once more when it ends. A page read
+// again after that faults back in from the file (usually still in the page cache).
+static double fileResidentBytes() {
+  FILE *f = fopen("/proc/self/statm", "r"); if (!f) return 0;
+  unsigned long size = 0, res = 0, shared = 0; const int n = fscanf(f, "%lu %lu %lu", &size, &res, &shared); fclose(f);
+  return n == 3 ? (double)shared * (double)sysconf(_SC_PAGESIZE) : 0;
+}
+static std::atomic<uint64_t> g_vpageDrops{0};
 static void verifyAll() {
   if (g_lazy) if (const char *d = getenv("WISP_TEST_VERIFY_DELAY_MS")) {  // the helper's own tests only: hold the background check
     for (long w = atol(d); w > 0 && !g_vstop; w -= 10) std::this_thread::sleep_for(std::chrono::milliseconds(10)); }
   const auto t0 = std::chrono::steady_clock::now(); const double c0 = cpuMs();
   const uint32_t n = nBits();
   unsigned th; { std::lock_guard<std::mutex> l(g_vm); th = g_vthreads; }  // set by startVerify before this thread starts
+  static const double fileCap = [] { const char *v = getenv("WISP_CHECK_FILE_MB"); return v && *v ? atof(v) * 1048576.0 : 256.0 * 1048576.0; }();
   std::atomic<uint32_t> next{0}; std::atomic<bool> bad{false}; std::mutex em; std::string first;
   auto work = [&] {
     for (;;) {
       const uint32_t i = next++;
       if (i >= n || bad || g_vstop) return;
+      if (fileCap > 0 && (i & 63) == 0 && fileResidentBytes() > fileCap) { g_file->drop_pages(); g_vpageDrops++; }
       uint64_t kept = 0; std::string e;
       if (g_lazy) {  // the converter's order: a stream its per-stream rules refuse is left out (an error on that signal only);
         // every other stream must decode, or the converter refuses the whole file (as the scan open's re-plan + check)
@@ -339,9 +383,8 @@ static void verifyAll() {
   // idle). Give it back:
   // interactive reads refill only what they use.
   g_file->drop_cache();
-#if defined(__GLIBC__)
-  malloc_trim(0);
-#endif
+  g_file->drop_pages(); g_vpageDrops++;
+  giveBack();
   std::unique_lock<std::mutex> l(g_vm);
   g_vms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(); g_vcpu = cpuMs() - c0;
   if (g_vstop && !bad) { g_vstate = 2; g_verr = FILE_REFUSED + "closed"; }
@@ -462,6 +505,8 @@ static bool read(uint32_t i, uint32_t b, uint64_t from, uint64_t upto, SrcRows &
     const CRow *c = computedRow(i - nStoredTyped(), err); if (!c) return false;
     if (from < g_cw0 || upto > g_cw1) { err = "outside the window the computed rows were made for"; return false; }
     const auto &R = c->rows; const size_t n = R.n(); size_t k0 = std::lower_bound(R.t.data(), R.t.data() + n, from) - R.t.data(); if (k0) k0--;
+    const size_t k1 = std::upper_bound(R.t.data() + k0, R.t.data() + n, upto) - R.t.data();
+    if (k1 > k0) { out.t.reserve(k1 - k0); out.off.reserve(k1 - k0 + 1); out.v.reserve(R.off[k1] - R.off[k0]); }
     for (size_t k = k0; k < n && R.t[k] <= upto; k++) { out.t.push_back(R.t[k]); out.v.insert(out.v.end(), R.v.data() + R.off[k], R.v.data() + R.off[k + 1]); out.off.push_back(out.v.size()); }
     return true;
   }
@@ -508,7 +553,7 @@ namespace dsrc {  // (no direct read in this build)
 static wcz::Dict g_dict;
 static void close() {}
 static bool isPlanFile(const uint8_t *, size_t) { return false; }
-static bool open(const std::string &, std::string &err) { err = "reading FSDB files directly is not built in"; return false; }
+static bool open(const std::string &, std::string &err, bool = false) { err = "reading FSDB files directly is not built in"; return false; }
 static uint32_t nSignals() { return 0; }
 static uint32_t nblk(uint32_t) { return 0; }
 static uint64_t blockT0(uint32_t, uint32_t) { return UINT64_MAX; }
@@ -527,6 +572,7 @@ static std::string verifyNow() { return ""; }
 static bool verifyStart() { return false; }
 static double verifyIdleMs() { return -1; }
 static const char *verifyStartName() { return "open"; }
+static std::atomic<uint64_t> g_vpageDrops{0}, g_giveBacks{0};
 static bool lazyMode() { return false; }
 static int checkNow() { return 1; }
 static double refusedAfterMs() { return -1; }

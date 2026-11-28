@@ -42,7 +42,9 @@ inline bool proven_release(const std::string &ver) {
 // directory after the first that introduces ids with no scope, variable or datatype records. This decode cannot place
 // those ids on a name, so any such directory refuses the whole run, even with the outside-writes statement. A directory
 // sequence this scan cannot read also refuses (fail closed). "" = none found (which certifies nothing: the statement stays required).
-inline std::string forceStatusRefusal(const uint8_t *raw, uint64_t n) {
+// annotDirs != nullptr (the per-name own-stream rule): such a directory is counted there as a force-annotation gap (force
+// status is kept apart from values) and the scan goes on; an unreadable sequence still refuses.
+inline std::string forceStatusRefusal(const uint8_t *raw, uint64_t n, uint64_t *annotDirs = nullptr) {
   std::string why;
   auto le = [&](uint64_t o, unsigned w, uint64_t &v) { if (o > n || w > n - o) return false; v = 0; for (unsigned q = 0; q < w; q++) v |= (uint64_t)raw[o + q] << (8 * q); return true; };
   uint64_t sec = n > 0x3c ? (uint64_t)raw[0x3c] * 256 : 0, o = 0, ids = 0, cnt = 0; const unsigned w = n > 0x100 && raw[0x100] == 1 ? 8 : 4;
@@ -51,7 +53,7 @@ inline std::string forceStatusRefusal(const uint8_t *raw, uint64_t n) {
     if (d >= 100000 || !le(o + 1, w, ids)) { why = "the dump's tree directory sequence is not readable"; break; }
     o += 1 + w; uint64_t recs = 0;
     for (int g = 0; g < 3 && why.empty(); g++) { if (!le(o, 4, cnt) || cnt > 1000000) { why = "the dump's tree directory sequence is not readable"; break; } o += 4 + 12 * cnt; recs += cnt; }
-    if (why.empty() && d > 0 && ids > 0 && recs == 0) why = "the dump carries undeclared id records (force-status records: a force or an outside write in the run)";
+    if (why.empty() && d > 0 && ids > 0 && recs == 0) { if (annotDirs) ++*annotDirs; else why = "the dump carries undeclared id records (force-status records: a force or an outside write in the run)"; }
   }
   return why;
 }

@@ -26,18 +26,18 @@ struct WczStored final : LeafSource {
   std::unordered_map<uint32_t, std::shared_ptr<const Hist>> cache;
   uint64_t cacheBytes = 0; void dropCache() override { cache.clear(); cacheBytes = 0; }
   uint64_t cachedBytes() const override { return cacheBytes; }
-  int8_t tsExp = 0; uint16_t tsMult = 1; uint64_t tEnd = 0;
+  int8_t tsExp = 0; uint16_t tsMult = 1; uint64_t tBegin = 0, tEnd = 0;
   ~WczStored() override { ZSTD_freeDCtx(zd); if (m) munmap((void *)m, n); }
   explicit WczStored(const std::string &path) {
     int fd = ::open(path.c_str(), O_RDONLY); if (fd < 0) throw std::runtime_error("cannot open " + path);
     struct stat st; fstat(fd, &st); n = st.st_size; void *p = mmap(nullptr, n, PROT_READ, MAP_PRIVATE, fd, 0); ::close(fd);
     if (p == MAP_FAILED) throw std::runtime_error("mmap " + path); m = (const uint8_t *)p;
     std::string err; if (!r.open(m, n, err)) throw std::runtime_error(path + ": " + err);
-    const auto &D = r.dict(); tsExp = r.header().tsExp; tsMult = r.header().tsMult; tEnd = r.horizon() == wcz::NONE64 ? r.header().tBegin : r.horizon();
+    const auto &D = r.dict(); tsExp = r.header().tsExp; tsMult = r.header().tsMult; tBegin = r.header().tBegin; tEnd = r.horizon() == wcz::NONE64 ? r.header().tBegin : r.horizon();
     std::vector<std::string> path_(D.scopes.size());
     for (size_t i = 0; i < D.scopes.size(); i++) { auto &s = D.scopes[i]; path_[i] = (s.parent == wcz::NONE32 ? std::string() : path_[s.parent] + ".") + D.strs[s.name]; }
     static const std::regex RG("\\[-?\\d+:-?\\d+\\]$");
-    for (auto &v : D.vars) {
+    for (const auto &v : D.vars) {
       std::string nm = path_[v.scope] + "." + std::regex_replace(D.strs[v.name], RG, "");
       if (v.signal != wcz::NONE32 && v.type == 0) var.emplace(nm, V{v.signal, (long long)v.msb, (long long)v.lsb});
       if (v.signal == wcz::NONE32) { absent.emplace(nm, std::make_pair((long long)v.msb, (long long)v.lsb)); absentType.emplace(nm, (uint32_t)v.type); }

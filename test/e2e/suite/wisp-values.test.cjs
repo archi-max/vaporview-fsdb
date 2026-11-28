@@ -163,7 +163,7 @@ module.exports = {
   'Value API: an x the dump never changes (a-trace/a acc, no reset) is x, not no value': async () => {
     if (format !== 'fsdb' && format !== 'wcz') { console.log(`NOT RUN x: FSDB / WCZ only (E2E_FORMAT=${format})`); return; }
     const fmt = process.env.E2E_FIXTURES_FMT_DIR || '';
-    const file = path.join(fmt, format, 'test/e2e/fixtures/trace/a.vcs.' + format);
+    const file = path.join(fmt, format, 'test/e2e/fixtures/trace/a.sim.' + format);
     if (!fmt || !fs.existsSync(file)) { console.log(`NOT RUN x: no ${file}`); return; }
     await unsetOutsideWrites();
     try {

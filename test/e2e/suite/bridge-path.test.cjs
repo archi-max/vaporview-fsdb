@@ -101,7 +101,7 @@ module.exports = {
   // vscode-port: a generate block's instances are scopes named with their index (lane[0], g_cl[0]).
   // Every add by path goes through document.findTreeItem: the palette, waveformViewer.addVariable, the editor link's
   // Show in Waveform and Trace's add-inputs. Fixture: design E (test/trace/designs/e_misc.sv, generate block 'lane');
-  // its E2E_FORMAT twin is the VCS run (.vcs.<fmt>, twinPath), as users dump it.
+  // its E2E_FORMAT twin is the VCS run (.sim.<fmt>, twinPath), as users dump it.
   'Add Variable by Path through a generate-indexed scope: tb_e.dut.lane[1].r (palette and API); a missing path is named': async () => {
     await closeAll();
     const uri = String(await open(vscode.Uri.file(path.join(require('./helpers.cjs').root, 'test/trace/dumps/e.icarus.vcd'))));

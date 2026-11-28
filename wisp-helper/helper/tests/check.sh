@@ -30,24 +30,64 @@
 #  11 failed name: a copy of the WCZ vector named *.FAILED (and a link to it with a good name) is refused with code
 #     failedFile, naming the failed file and its .diff.tsv; with "force": true it opens, says "selfCheckFailed":true, and answers as the vector does
 #  12 known-id table: on the WCZ vector and (with [wcz-from-vcd]) a generated WCZ with nested and sibling scopes,
-#     WISP_KNOWN_CHECK=1 builds the table both ways (one native pass, and the scope walk) and must report 0 differing ids
-#     with every var of the fixture known; valueAt for every id from 0 to the last netlist id + 1 answers the same with
-#     the native table and with WISP_KNOWN_WALK=1
+#     the test build (<wisp-helper>-test, the test settings compiled in) with WISP_KNOWN_CHECK=1 builds the listed-scope
+#     table both ways (the library's full pass, and the scope walk) and must report 0 differing ids with every var of the
+#     fixture known; valueAt for every id from 0 to the last netlist id + 1 answers the same with the shipped helper's
+#     table and with WISP_KNOWN_WALK=1 (the walk); the shipped helper ignores WISP_KNOWN_CHECK
 #  13 check start setting (on): WISP_VERIFY_START other than open, idle:<seconds> or request/off refuses an FSDB open
 #     (fileRefused, the setting's wording); each good value passes the setting (the header-probe file is then refused
 #     for its bytes, not for the setting); a WCZ open ignores it
 #  14 reserved scopes (with [wcz-from-vcd]): on a generated WCZ with a top-level $object_root (holding $hidden_class), a
 #     $unreferenced_value_ids scope and, under top, $unm_blk_1 and $ivl_for_loop0 (unnamed blocks as a tool names them):
-#     the open lists top only at the top level; top's children are $ivl_for_loop0 and $unm_blk_1 with their vars
-#     (signal ids); the known-id table has the 3 vars outside the reserved scopes, native == walk; a var in an unnamed
-#     block answers valueAt; a var under $object_root is an unknown signal
+#     the open lists $object_root and top at the top level; top's children are $ivl_for_loop0 and $unm_blk_1 with
+#     their vars (signal ids); $object_root's children are its var o and no scope ($hidden_class stays out); the
+#     known-id table has the 4 vars outside the reserved scopes, native == walk; a var in an unnamed block and the var
+#     under $object_root answer valueAt; the var under $hidden_class (#5) is an unknown signal
+#  15 scope types (with [wcz-from-vcd]): struct, union and class scopes answer their own type in a children reply; an
+#     interface answers module and a begin block begin (as before)
+#  16 wide scope (with [wcz-from-vcd]): a generated WCZ whose top scope has 262,145 child scopes (256 pages of 1024
+#     and one more), one 1-bit var each: children of top lists all 262,145; the known-id table has 262,145 ids, native ==
+#     walk; the last child's var answers valueAt (the helper used to stop at 256 pages, so it was an unknown signal)
+#  17 findNames (same fixture): substring "c262144.q" finds top.c262144.q with the last var's signal id; glob
+#     "top.c26214?.q" finds the 5 names c262140..c262144 after scanning every var; limit 2 gives 2 and truncated;
+#     a missing pattern, a bad match and limit 0 are errors
+#  (the fixtures of cases 18 to 21 are written at the start of the run by their generators in fixtures/)
+#  18 ids with no listed var (fixtures/orph.wcz, made by fixtures/mkorph.cpp): four stored signals; ids 1 and 2 have a
+#     var under top, id 3 has no var, id 4's only var is under $unreferenced_value_ids. Every stored id except those named
+#     under the reserved scopes is known: 1, 2 and 3 answer with their stored values, 4 is an unknown signal; a
+#     WISP_KNOWN setting (deleted) changes nothing
+#  19 META page checks (fixtures/msum.wcz, made by fixtures/mkmsum.cpp: META page checksums over three pages, one
+#     byte of a var on page 1 damaged, seg_xxh64 as written): by default the open works, the top scope lists its 16
+#     children and valueAt id 1 answers; children of top.s7 (whose vars are on page 1) gets "the file is damaged (META
+#     page 1 checksum mismatch); run the full check of the file"; verify fails. WISP_META_CHECK=whole refuses the open;
+#     any other value refuses it with the setting's wording. After the damage is seen, the next valueAt of id 1 answers
+#     the same value and carries "damaged": the damage message
+#  20 open counts (fixtures/msum-absent.wcz, made by fixtures/mkmsum.cpp --absent: the same layout, no damage, 480 of
+#     4320 vars with no signal and no reason): the open reply's metadata is the same with page checks and with
+#     WISP_META_CHECK=whole
+#  21 INDEX page checks (fixtures/ixps.wcz, made by fixtures/mkixps.cpp: INDEX page checksums over five pages, one
+#     byte of signal 3000's index entry on page 3 damaged, seg_xxh64 as written): by default the open works and
+#     valueAt id 1 answers; valueAt id 3001 (signal 3000) gets "the file is damaged (INDEX page 3 checksum mismatch);
+#     run the full check of the file". WISP_INDEX_CHECK=whole refuses the open; any other value refuses it with the
+#     setting's wording
 # Usage: check.sh <wisp-helper> <on|off> <file.wcz> [wcz-from-vcd]
 # Prints PASS / FAIL / SKIP per case and a summary; exit 0 = no FAIL.
 set -u
 H=${1:?usage: check.sh <wisp-helper> <on|off> <file.wcz> [wcz-from-vcd]}; M=${2:?mode}; W=${3:?file.wcz}; V2W=${4:-}; fails=0; pass=0
 case "$M" in on|off) ;; *) echo "mode must be on or off"; exit 2;; esac
+HT=$H-test  # the test build (helper/build.sh): the test settings WISP_KNOWN_CHECK / WISP_KNOWN_WALK compiled in
+[ -x "$HT" ] || { echo "no test build $HT (helper/build.sh makes it next to the helper)"; exit 2; }
 export LC_ALL=C  # (BSD tr and grep on binary replies need the C locale; macOS)
 T=$(mktemp -d); trap 'rm -rf "${T:?}"' EXIT
+# the fixtures of cases 18 to 21, written into $T from their generators (fixtures/mk*.cpp, the repository's include/;
+# CXX, ZSTD_CFLAGS and ZSTD_LIBS as for make): FX is empty when they cannot be built, and those cases fail
+TD=$(cd "$(dirname "$0")" && pwd); RI=$TD/../../include; FX=$T/fx; mkdir -p "$FX"
+if ${CXX:-c++} -std=c++17 -O1 -I"$RI" ${ZSTD_CFLAGS:-} -o "$T/mkorph" "$TD/fixtures/mkorph.cpp" ${ZSTD_LIBS:--lzstd} > "$T/mk.log" 2>&1 \
+   && ${CXX:-c++} -std=c++17 -O1 -I"$RI" ${ZSTD_CFLAGS:-} -o "$T/mkmsum" "$TD/fixtures/mkmsum.cpp" ${ZSTD_LIBS:--lzstd} >> "$T/mk.log" 2>&1 \
+   && "$T/mkorph" "$FX/orph.wcz" >> "$T/mk.log" 2>&1 && "$T/mkmsum" "$FX/msum.wcz" >> "$T/mk.log" 2>&1 \
+   && "$T/mkmsum" --absent "$FX/msum-absent.wcz" >> "$T/mk.log" 2>&1 \
+   && ${CXX:-c++} -std=c++17 -O1 -I"$RI" ${ZSTD_CFLAGS:-} -o "$T/mkixps" "$TD/fixtures/mkixps.cpp" ${ZSTD_LIBS:--lzstd} >> "$T/mk.log" 2>&1 \
+   && "$T/mkixps" "$FX/ixps.wcz" >> "$T/mk.log" 2>&1; then :; else rm -f "$FX"/*.wcz; echo "fixtures not built: $(tail -3 "$T/mk.log" | tr '\n' ' ')"; fi
 ask() { printf '%s\n' "$@" | "$H" 3>&1 1>/dev/null 2>/dev/null; }  # replies: JSON lines on descriptor 3
 line() { printf '%s\n' "$1" | grep "\"id\":$2[,}]"; }
 ok() { echo "PASS $*"; pass=$((pass+1)); }; bad() { echo "FAIL $*"; fails=$((fails+1)); }
@@ -189,12 +229,14 @@ kc() {  # kc FILE: the known-id check on FILE; prints "<known> <differing>" from
   n=$(line "$(ask '{"id":1,"cmd":"open","file":"'"$f"'"}')" 1 | grep -o '"netlistIdCount":[0-9]*' | cut -d: -f2)
   [ -n "$n" ] || { echo "open failed"; return; }
   q=('{"id":1,"cmd":"open","file":"'"$f"'"}'); for i in $(seq 0 $((n + 1))); do q+=('{"id":'$((i + 2))',"cmd":"valueAt","signalIds":['$i'],"t":0,"prev":false}'); done
-  printf '%s\n' "${q[@]}" | WISP_KNOWN_CHECK=1 "$H" 3>/dev/null 1>/dev/null 2>"$T/kc.err"
+  printf '%s\n' "${q[@]}" | WISP_KNOWN_CHECK=1 "$HT" 3>/dev/null 1>/dev/null 2>"$T/kc.err"
   e=$(grep -o 'known ids: [0-9]* of [0-9]*, native vs walk differ at [0-9]*' "$T/kc.err" | sed 's/known ids: \([0-9]*\) of [0-9]*, native vs walk differ at \([0-9]*\)/\1 \2/')
   a=$(printf '%s\n' "${q[@]}" | "$H" 3>&1 1>/dev/null 2>/dev/null | grep -v '"id":[01][,}]' | sed 's/"ms":[0-9.e-]*//' | md5sum | cut -c1-12)
-  b=$(printf '%s\n' "${q[@]}" | WISP_KNOWN_WALK=1 "$H" 3>&1 1>/dev/null 2>/dev/null | grep -v '"id":[01][,}]' | sed 's/"ms":[0-9.e-]*//' | md5sum | cut -c1-12)
+  b=$(printf '%s\n' "${q[@]}" | WISP_KNOWN_WALK=1 "$HT" 3>&1 1>/dev/null 2>/dev/null | grep -v '"id":[01][,}]' | sed 's/"ms":[0-9.e-]*//' | md5sum | cut -c1-12)
   echo "${e:-none none} $n $([ "$a" = "$b" ] && echo same || echo differ)"; }
 read -r k d n s <<< "$(kc "$W")"
+printf '%s\n' '{"id":1,"cmd":"open","file":"'"$W"'"}' '{"id":2,"cmd":"valueAt","signalIds":[0],"t":0,"prev":false}' | WISP_KNOWN_CHECK=1 WISP_KNOWN_WALK=1 "$H" 3>/dev/null 1>/dev/null 2>"$T/kc0.err"
+! grep -q 'known ids:' "$T/kc0.err" && ok "12 the shipped helper ignores the test settings (WISP_KNOWN_CHECK, WISP_KNOWN_WALK)" || bad "12 the shipped helper ran the test setting: $(head -1 "$T/kc0.err")"
 [ "$d" = 0 ] && [ "$k" != none ] && [ "$k" -gt 0 ] && [ "$s" = same ] && ok "12 known-id table (vector): $k known, 0 differing; valueAt ids 0..$((n + 1)) same with the walk" || bad "12 known-id table (vector): known '$k' differing '$d' answers '$s'"
 if [ -z "$V2W" ] || [ ! -x "$V2W" ]; then echo "SKIP 12 known-id table (nested scopes): no wcz-from-vcd given"
 else
@@ -236,10 +278,107 @@ else
       ask '{"id":1,"cmd":"open","file":"'"$T/rs.wcz"'"}' '{"id":3,"cmd":"children","scopeOffsetIdx":'"${ix:-0}"',"scopePath":"top.'"$sc"'"}' | grep '"id":3[,}]' | grep -o '"name":"'"$v"'"[^}]*"signalId":[0-9]*' | grep -o '[0-9]*$'; }
     u=$(sid '$unm_blk_1' u)
     va=$(line "$(ask '{"id":1,"cmd":"open","file":"'"$T/rs.wcz"'"}' '{"id":2,"cmd":"valueAt","signalIds":['"${u:-0}"'],"t":0,"prev":false}')" 2)
-    vo=$(line "$(ask '{"id":1,"cmd":"open","file":"'"$T/rs.wcz"'"}' '{"id":2,"cmd":"valueAt","signalIds":[4],"t":0,"prev":false}')" 2)
-    [ "$tops" = top ] && [ "$kids" = '$ivl_for_loop0,$unm_blk_1' ] && [ "$k" = 3 ] && [ "$d" = 0 ] && [ "$s" = same ] && [ -n "$u" ] && [[ "$va" == *'"values":["1"]'* ]] && [[ "$vo" == *'unknown signal'* ]] \
-      && ok "14 reserved scopes: top level [$tops], top's children [$kids], 3 known (native == walk), u (#$u) in \$unm_blk_1 answers, #4 under \$object_root unknown" \
-      || bad "14 reserved scopes: top [$tops] children [$kids] known '$k' differ '$d' answers '$s' u '${u:-none}' valueAt ${va:0:120} | #4 ${vo:0:120}"
+    # $object_root's children (its scopeOffsetIdx from the open's top list), the id of o in it, and its value
+    ro=$(line "$r" 1 | grep -o '{"name":"\$object_root"[^}]*}' | grep -o '"scopeOffsetIdx":[0-9]*' | cut -d: -f2)
+    rc=$(line "$(ask '{"id":1,"cmd":"open","file":"'"$T/rs.wcz"'"}' '{"id":2,"cmd":"children","scopeOffsetIdx":'"${ro:-0}"',"scopePath":"$object_root"}')" 2)
+    rs=$(printf '%s' "$rc" | grep -o '"scopes":\[[^]]*\]' | grep -o '"name":"[^"]*"' | cut -d'"' -f4 | paste -sd,)
+    o=$(printf '%s' "$rc" | grep -o '"name":"o"[^}]*"signalId":[0-9]*' | grep -o '[0-9]*$')
+    vo=$(line "$(ask '{"id":1,"cmd":"open","file":"'"$T/rs.wcz"'"}' '{"id":2,"cmd":"valueAt","signalIds":['"${o:-0}"'],"t":0,"prev":false}')" 2)
+    vh=$(line "$(ask '{"id":1,"cmd":"open","file":"'"$T/rs.wcz"'"}' '{"id":2,"cmd":"valueAt","signalIds":[5],"t":0,"prev":false}')" 2)
+    [ "$tops" = '$object_root,top' ] && [ "$kids" = '$ivl_for_loop0,$unm_blk_1' ] && [ -n "$ro" ] && [ -z "$rs" ] && [ "$o" = 4 ] && [ "$k" = 4 ] && [ "$d" = 0 ] && [ "$s" = same ] && [ -n "$u" ] && [[ "$va" == *'"values":["1"]'* ]] && [[ "$vo" == *'"values":["0"]'* ]] && [[ "$vh" == *'unknown signal'* ]] \
+      && ok "14 reserved scopes: top level [$tops], top's children [$kids], \$object_root lists o (#$o) and no scope, 4 known (native == walk), u (#$u) in \$unm_blk_1 and o answer, #5 under \$hidden_class unknown" \
+      || bad "14 reserved scopes: top [$tops] children [$kids] object root '${ro:-none}' scopes [$rs] o '${o:-none}' known '$k' differ '$d' answers '$s' u '${u:-none}' valueAt ${va:0:120} | o ${vo:0:120} | #5 ${vh:0:120}"
   fi
+fi
+# 15
+if [ -z "$V2W" ] || [ ! -x "$V2W" ]; then echo "SKIP 15 scope types: no wcz-from-vcd given"
+else
+  printf '$timescale 1ns $end\n$scope module top $end\n$var wire 1 ! t0 $end\n$scope struct s $end\n$var wire 1 " a $end\n$upscope $end\n$scope union u $end\n$var wire 1 # b $end\n$upscope $end\n$scope class c $end\n$var wire 1 $ k $end\n$upscope $end\n$scope interface i $end\n$var wire 1 %% f $end\n$upscope $end\n$scope begin g $end\n$var wire 1 & e $end\n$upscope $end\n$upscope $end\n$enddefinitions $end\n#0\n0!\n0"\n0#\n0$\n0%%\n0&\n' > "$T/st.vcd"
+  if ! "$V2W" "$T/st.vcd" "$T/st.wcz" > "$T/st.log" 2>&1; then bad "15 scope types: fixture conversion failed: $(tail -1 "$T/st.log")"
+  else
+    r=$(line "$(ask '{"id":1,"cmd":"open","file":"'"$T/st.wcz"'"}' '{"id":2,"cmd":"children","scopeOffsetIdx":0,"scopePath":"top"}')" 2)
+    ty() { printf '%s' "$r" | grep -o '{"name":"'"$1"'"[^}]*}' | grep -o '"type":"[^"]*"' | cut -d'"' -f4; }
+    got="s=$(ty s) u=$(ty u) c=$(ty c) i=$(ty i) g=$(ty g)"
+    [ "$got" = "s=struct u=union c=class i=module g=begin" ] && ok "15 scope types: $got" || bad "15 scope types: $got (want s=struct u=union c=class i=module g=begin) ${r:0:200}"
+  fi
+fi
+# 16
+if [ -z "$V2W" ] || [ ! -x "$V2W" ]; then echo "SKIP 16 wide scope: no wcz-from-vcd given"
+else
+  NW=262145
+  { printf '$timescale 1ns $end\n$scope module top $end\n'
+    awk -v n=$NW 'BEGIN { for (i = 0; i < n; i++) printf "$scope module c%d $end\n$var wire 1 i%d q $end\n$upscope $end\n", i, i }'
+    printf '$upscope $end\n$enddefinitions $end\n#0\n$dumpvars\n'
+    awk -v n=$NW 'BEGIN { for (i = 0; i < n; i++) printf "0i%d\n", i }'
+    printf '$end\n#10\n1i%d\n' $((NW - 1)); } > "$T/ws.vcd"
+  if ! "$V2W" "$T/ws.vcd" "$T/ws.wcz" > "$T/ws.log" 2>&1; then bad "16 wide scope: fixture conversion failed: $(tail -1 "$T/ws.log")"
+  else
+    r=$(ask '{"id":1,"cmd":"open","file":"'"$T/ws.wcz"'"}' '{"id":2,"cmd":"children","scopeOffsetIdx":0,"scopePath":"top"}')
+    li=$(line "$r" 2 | grep -o '{"name":"c'$((NW - 1))'"[^}]*}' | grep -o '"scopeOffsetIdx":[0-9]*' | cut -d: -f2)
+    sg=$(line "$(ask '{"id":1,"cmd":"open","file":"'"$T/ws.wcz"'"}' '{"id":2,"cmd":"children","scopeOffsetIdx":'"${li:-0}"',"scopePath":"top.c'$((NW - 1))'"}')" 2 | grep -o '"signalId":[0-9]*' | cut -d: -f2)
+    va=$(printf '%s\n' '{"id":1,"cmd":"open","file":"'"$T/ws.wcz"'"}' '{"id":2,"cmd":"valueAt","signalIds":['"${sg:-0}"'],"t":10,"prev":false}' | WISP_KNOWN_CHECK=1 "$HT" 3>&1 1>/dev/null 2>"$T/ws.err" | grep '"id":2[,}]')
+    kn=$(grep -o 'known ids: [0-9]* of [0-9]*, native vs walk differ at [0-9]*' "$T/ws.err")
+    [ "$(line "$r" 2 | grep -o '"name":"c[0-9]*"' | wc -l | tr -d ' ')" = $NW ] && [ -n "$sg" ] && [[ "$va" == *'"values":["1"]'* ]] && [[ "$kn" == "known ids: $NW of "*", native vs walk differ at 0" ]] \
+      && ok "16 wide scope: top lists $NW children, $kn, the last child's var (#$sg) answers" \
+      || bad "16 wide scope: children $(line "$r" 2 | grep -o '"name":"c[0-9]*"' | wc -l | tr -d ' ') of $NW, last var '${sg:-none}', '$kn', valueAt ${va:0:120}"
+    r=$(ask '{"id":1,"cmd":"open","file":"'"$T/ws.wcz"'"}' '{"id":2,"cmd":"findNames","pattern":"c262144.q"}' '{"id":3,"cmd":"findNames","pattern":"top.c26214?.q","match":"glob"}' \
+            '{"id":4,"cmd":"findNames","pattern":"q","limit":2}' '{"id":5,"cmd":"findNames"}' '{"id":6,"cmd":"findNames","pattern":"q","match":"regex"}' '{"id":7,"cmd":"findNames","pattern":"q","limit":0}')
+    f2=$(line "$r" 2); f3=$(line "$r" 3); f4=$(line "$r" 4)
+    n3=$(printf '%s' "$f3" | grep -o '"path":"top.c26214[0-4].q"' | wc -l | tr -d ' ')
+    ne=0; for i in 5 6 7; do [[ "$(line "$r" $i)" == *'"error"'* ]] && ne=$((ne+1)); done
+    [[ "$f2" == *'"names":[{"path":"top.c262144.q","signalId":'"${sg:-x}"'}]'* ]] && [ "$n3" = 5 ] && [[ "$f3" == *'"scanned":'$NW','* ]] && [[ "$f3" == *'"truncated":false'* ]] \
+      && [ "$(printf '%s' "$f4" | grep -o '"path"' | wc -l | tr -d ' ')" = 2 ] && [[ "$f4" == *'"truncated":true'* ]] && [ $ne = 3 ] \
+      && ok "17 findNames: substring finds the last var (#$sg), glob finds 5 of $NW scanned, limit 2 truncates, 3 bad requests refused" \
+      || bad "17 findNames: substring ${f2:0:140} | glob $n3 found ${f3:0:100} | limit ${f4:0:100} | errors $ne of 3"
+  fi
+fi
+# 18 ids with no listed var
+OF=$FX/orph.wcz
+if [ ! -f "$OF" ]; then bad "18 ids with no listed var: fixture $OF missing"
+else
+  rd() { ask '{"id":1,"cmd":"open","file":"'"$OF"'"}' '{"id":2,"cmd":"valueAt","signalIds":['"$1"'],"t":55,"prev":false}' | grep '"id":2[,}]'; }
+  o17() { local i; for i in 1 2 3 4; do r=$(rd $i); case "$r" in *'"values":["'*) printf '%s ' "$(printf '%s' "$r" | grep -o '"values":\["[01]*"' | cut -d'"' -f4)";; *'unknown signal'*) printf 'unknown ';; *) printf 'other ';; esac; done; }
+  d17=$(unset WISP_KNOWN; o17); s17=$(export WISP_KNOWN=listed; o17)
+  [ "$d17" = '10100000 10101000 10100100 unknown ' ] && [ "$s17" = "$d17" ] \
+    && ok "18 ids with no listed var: [${d17% }]: the id with no var answers, the id named under a reserved scope is unknown; WISP_KNOWN=listed changes nothing" \
+    || bad "18 ids with no listed var: [${d17% }], with WISP_KNOWN=listed [${s17% }]"
+fi
+# 19 META page checks
+MF=$FX/msum.wcz
+if [ ! -f "$MF" ]; then bad "19 META page checks: fixture $MF missing"
+else
+  q18() { ask '{"id":1,"cmd":"open","file":"'"$MF"'"}' '{"id":2,"cmd":"children","scopeOffsetIdx":0,"scopePath":"top"}' '{"id":3,"cmd":"valueAt","signalIds":[1],"t":15,"prev":false}' '{"id":4,"cmd":"children","scopeOffsetIdx":8,"scopePath":"top.s7"}' '{"id":5,"cmd":"verify"}' '{"id":6,"cmd":"valueAt","signalIds":[1],"t":15,"prev":false}'; }
+  r=$(unset WISP_META_CHECK; q18); w=$(export WISP_META_CHECK=whole; q18 | grep '"id":1[,}]'); x=$(export WISP_META_CHECK=pages; q18 | grep '"id":1[,}]')
+  c2=$(printf '%s\n' "$r" | grep '"id":2[,}]' | grep -o '"scopeOffsetIdx":' | wc -l | tr -d ' ')
+  [[ "$(printf '%s\n' "$r" | grep '"id":1[,}]')" == *'"result"'* && "$c2" = 16 && "$(printf '%s\n' "$r" | grep '"id":3[,}]')" == *'"values":["1"]'* \
+     && "$(printf '%s\n' "$r" | grep '"id":4[,}]')" == *'the file is damaged (META page 1 checksum mismatch); run the full check of the file'* \
+     && "$(printf '%s\n' "$r" | grep '"id":5[,}]')" == *'"error"'* && "$w" == *'"error"'* && "$x" == *'WISP_META_CHECK must be page or whole, not pages'* \
+     && "$(printf '%s\n' "$r" | grep '"id":3[,}]')" != *'"damaged"'* \
+     && "$(printf '%s\n' "$r" | grep '"id":6[,}]')" == *'"values":["1"]'*'"damaged":"the file is damaged (META page 1 checksum mismatch); run the full check of the file"'* ]] \
+    && ok "19 META page checks: opens by default, 16 children, id 1 answers, top.s7 (damaged page 1) fails with the damage message, verify fails, the next answer for id 1 carries the damage notice and the same value; whole refuses the open; a bad value refuses with the setting's wording" \
+    || bad "19 META page checks: $(printf '%s' "$r" | tr '\n' ' ' | cut -c1-300) | whole ${w:0:120} | bad value ${x:0:120}"
+fi
+# 20 open counts with page checks and with the whole check (fixtures/msum-absent.wcz, made by fixtures/mkmsum.cpp --absent:
+#    480 of 4320 vars have no signal and no reason, so the page checks take the count from the page-sum section)
+AF=$FX/msum-absent.wcz
+if [ ! -f "$AF" ]; then bad "20 open counts: fixture $AF missing"
+else
+  q19() { ask '{"id":1,"cmd":"open","file":"'"$AF"'"}' | grep '"id":1[,}]' | grep -o '"metadata":{[^}]*}'; }
+  p19=$(unset WISP_META_CHECK; q19); w19=$(export WISP_META_CHECK=whole; q19)
+  [[ "$p19" == *'"netlistIdCount":3840,'*'"skippedVars":480'* && "$p19" = "$w19" ]] \
+    && ok "20 open counts: page checks and the whole check give the same open metadata (3840 vars listed, 480 not stored, no reasons)" \
+    || bad "20 open counts: page ${p19:0:300} | whole ${w19:0:300}"
+fi
+# 21 INDEX page checks
+XF=$FX/ixps.wcz
+if [ ! -f "$XF" ]; then bad "21 INDEX page checks: fixture $XF missing"
+else
+  q20() { ask '{"id":1,"cmd":"open","file":"'"$XF"'"}' '{"id":2,"cmd":"valueAt","signalIds":[1],"t":0,"prev":false}' '{"id":3,"cmd":"valueAt","signalIds":[3001],"t":0,"prev":false}'; }
+  r20=$(unset WISP_INDEX_CHECK; q20); w20=$(export WISP_INDEX_CHECK=whole; q20 | grep '"id":1[,}]'); x20=$(export WISP_INDEX_CHECK=pages; q20 | grep '"id":1[,}]')
+  [[ "$(printf '%s\n' "$r20" | grep '"id":1[,}]')" == *'"result"'* && "$(printf '%s\n' "$r20" | grep '"id":2[,}]')" == *'"values":["0"]'* \
+     && "$(printf '%s\n' "$r20" | grep '"id":3[,}]')" == *'the file is damaged (INDEX page 3 checksum mismatch); run the full check of the file'* \
+     && "$w20" == *'"error"'* && "$x20" == *'WISP_INDEX_CHECK must be page or whole, not pages'* ]] \
+    && ok "21 INDEX page checks: opens by default, id 1 answers, id 3001 (its entry on damaged page 3) fails with the damage message; whole refuses the open; a bad value refuses with the setting's wording" \
+    || bad "21 INDEX page checks: $(printf '%s' "$r20" | tr '\n' ' ' | cut -c1-300) | whole ${w20:0:120} | bad value ${x20:0:120}"
 fi
 echo "check-helper ($M): $pass pass, $fails fail"; [ $fails = 0 ]

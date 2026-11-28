@@ -7,6 +7,7 @@
 // Checks are lazy: open() reads the header, Trailer, INDEX and dictionary but no DATA, and a signal's index entries
 // and blocks are checked on first use. That keeps open cheap on a large file; verify() runs every check eagerly.
 #pragma once
+#include <stdexcept>
 #include "wcz_block.h"
 #include <algorithm>
 #include <atomic>
@@ -14,6 +15,7 @@
 #include <chrono>
 #include <cstdio>
 #include <memory>
+#include <mutex>
 #include <string_view>
 #include <vector>
 #if defined(__unix__) || defined(__APPLE__)
@@ -32,12 +34,38 @@ enum { SF_OPTIONAL = 1 };
 enum { WRITER_CONVERTER = 1, WRITER_STREAM = 2 };
 // Header feature bits this reader implements, per class (SPEC §II.11): compat bit 1, absent-var reasons (vrsn).
 // (compat bit 0, NETW, is evaluated by the expansion tools, not by this reader.)
-enum { COMPAT_NETW = 1, COMPAT_VRSN = 2 };
-static const uint32_t KNOWN_INCOMPAT = 0; static const uint16_t KNOWN_RO_COMPAT = 0, KNOWN_COMPAT = COMPAT_VRSN;
+enum { COMPAT_NETW = 1, COMPAT_VRSN = 2, COMPAT_CHLD = 4, COMPAT_MSUM = 8, COMPAT_IXPS = 16 };
+// INDEX page sums (segment type 12, compat bit 4): an OPTIONAL segment before SEGNB with an xxh64 per 64 KiB page of the INDEX
+// body from SigX on: u32 page_shift (16), u32 n_pages, u64 from (= 24 + 40 x n_segments), u64 page_xxh64[n_pages]
+enum { SEG_IXPS = 12 };  // (11 is NETW, SPEC §II.13; 12 is the first type SPEC §II.3.2 leaves unknown)
+static const uint32_t KNOWN_INCOMPAT = 0; static const uint16_t KNOWN_RO_COMPAT = 0, KNOWN_COMPAT = COMPAT_VRSN | COMPAT_CHLD | COMPAT_MSUM | COMPAT_IXPS;
 enum { TAG_STRS = 0x53525453, TAG_SCOP = 0x504F4353, TAG_VARS = 0x53524156, TAG_SIGD = 0x44474953, TAG_ENUM = 0x4D554E45, TAG_EMEM = 0x4D454D45 };
 // Ancillary META section 'vrsn' (SPEC §II.4.7): why a declared var has no values. 16 B per entry.
 enum { TAG_VRSN = 0x6E737276 };
 static const uint32_t VRSN_SZ = 16;
+// ancillary META section 'chld', per scope of the META: u32 first child scope
+// (NONE32 = none), u32 child count, u32 first var (NONE32 = none), u32 var count. Goes with compat bit 2. Scopes in
+// breadth-first order (array scopes last among siblings), vars grouped by scope in scope order.
+enum { TAG_CHLD = 0x646C6863 };
+static const uint32_t CHLD_SZ = 16;
+// ancillary META section 'msum', the last section of the META body: u32 page_shift
+// (16: 64 KiB pages), u32 0, u64 covered (= this section's offset in the body), u64 xxh64[n] of body pages
+// [k << shift, min((k + 1) << shift, covered)), n = ceil(covered / page), then u64 xxh64 of this section's bytes before
+// it. Goes with compat bit 3. A reader that uses it checks a page before it uses any byte of it, instead of the META's
+// seg_xxh64 at open; the seg_xxh64 is still written (older readers and verify() check it).
+enum { TAG_MSUM = 0x6D75736D };
+static const uint32_t MSUM_SHIFT = 16;
+// the INDEX page sum segment body (type 12) for an INDEX body whose SigX starts at `from`
+// (= 24 + 40 x n_segments of that INDEX): u32 page_shift, u32 n_pages, u64 from, one xxh64 per 64 KiB page of
+// [from, len). Shared by the writer and by tools that rewrite an INDEX (netw-embed).
+static inline std::vector<uint8_t> indexPageSumsBody(const uint8_t *ixBody, uint64_t len, uint64_t from) {
+  const uint64_t tail = len - from, np = (tail + (1ull << MSUM_SHIFT) - 1) >> MSUM_SHIFT;
+  std::vector<uint8_t> b; b.reserve((size_t)(16 + 8 * np));
+  auto put = [&](uint64_t v, int n) { for (int i = 0; i < n; i++) b.push_back((uint8_t)(v >> (8 * i))); };
+  put(MSUM_SHIFT, 4); put(np, 4); put(from, 8);
+  for (uint64_t k = 0; k < np; k++) { const uint64_t a = k << MSUM_SHIFT; put(xxh64(ixBody + from + a, std::min<uint64_t>(tail - a, 1ull << MSUM_SHIFT)), 8); }
+  return b;
+}
 static const uint64_t MAX_BODY = 1ull << 40;
 static const uint32_t MAX_ITEMS = 1u << 28, MAX_SEG_BLOCKS = 1u << 24, MAX_DOFF_TOTAL = 1u << 24, MAX_STRING_LEN = 65535;
 enum { VS_STORED = 0, VS_ABSENT = 1, VS_UNSUPPORTED = 2 };
@@ -62,11 +90,57 @@ static inline const char *reasonCodeName(uint16_t c) {
 }
 // A var's absent/unsupported reason (SPEC §II.4.7): code (Appendix C) and an optional string index (or NONE32).
 struct VarReason { uint32_t var; uint16_t code; uint32_t text; };
+// a dictionary table that either owns its entries (as a vector) or
+// decodes them on access from the parsed sections in place (the image must stay valid, as for every other read). Entries
+// are returned by value.
+inline VarE decodeVar(const uint8_t *q) { return VarE{ld32(q), ld32(q + 4), ld32(q + 8), (int32_t)ld32(q + 12), (int32_t)ld32(q + 16), q[20], q[21], q[22], q[23], q[24], ld32(q + 28)}; }
+inline SigDecl decodeSig(const uint8_t *q) { SigDecl x; x.spec.bits = ld32(q); x.spec.vlen = ld32(q + 4); x.spec.fourState = q[8] != 0; x.spec.vtype = q[9]; x.blockRows = ld32(q + 12); x.spec.keyRows = ld32(q + 16); return x; }
+// per-page META checks (defined below). metaTouch(g, p, n): the entry of n bytes at p may be used.
+struct MetaPages; bool metaTouch(const MetaPages *g, const uint8_t *p, size_t n);
+template <class T, T (*Dec)(const uint8_t *), size_t SZ> class Table {
+  std::vector<T> own_; struct Ch { const uint8_t *p; size_t first, n; }; std::vector<Ch> ch_; size_t n_ = 0; const MetaPages *g_ = nullptr;
+ public:
+  void setGuard(const MetaPages *g) { g_ = g; }  // entries in place are checked per page on access
+  // the entry in place (nullptr: owned or out of range), for the page checks
+  const uint8_t *where(size_t i) const { if (ch_.empty() || i >= n_) return nullptr; size_t k = ch_.size() - 1; while (k && i < ch_[k].first) k--; return ch_[k].p + SZ * (i - ch_[k].first); }
+  bool inPlace() const { return !ch_.empty(); }
+  size_t size() const { return ch_.empty() ? own_.size() : n_; }
+  bool empty() const { return size() == 0; }
+  T operator[](size_t i) const {
+    if (ch_.empty()) return own_[i];
+    size_t k = ch_.size() - 1; if (k && i < ch_[k].first) { size_t lo = 0, hi = k; while (lo < hi) { size_t m = (lo + hi + 1) / 2; if (ch_[m].first <= i) lo = m; else hi = m - 1; } k = lo; }
+    const uint8_t *q = ch_[k].p + SZ * (i - ch_[k].first);
+    if (g_ && !metaTouch(g_, q, SZ)) return T{};  // a page that failed its check: nothing of it is used (MetaPages::error)
+    return Dec(q);
+  }
+  T at(size_t i) const { if (i >= size()) throw std::out_of_range("wcz::Table::at"); return (*this)[i]; }
+  void push_back(const T &x) { own_.push_back(x); }
+  void reserve(size_t k) { own_.reserve(k); }
+  void clear() { own_.clear(); ch_.clear(); n_ = 0; }
+  void shrink_to_fit() { own_.shrink_to_fit(); }
+  void appendOwned(const Table &o) { own_.insert(own_.end(), o.own_.begin(), o.own_.end()); }
+  // follow(): the same bytes at the same offsets of a new image
+  void rebase(const uint8_t *from, const uint8_t *to) { for (auto &c : ch_) c.p = to + (c.p - from); }
+  void appendInPlace(const uint8_t *p, size_t n) { if (n) { ch_.push_back(Ch{p, n_ ? n_ : own_.size(), n}); n_ = (n_ ? n_ : own_.size()) + n; } }
+  struct It { const Table *t; size_t i; T operator*() const { return (*t)[i]; } It &operator++() { ++i; return *this; } bool operator!=(const It &o) const { return i != o.i; } };
+  It begin() const { return It{this, 0}; } It end() const { return It{this, size()}; }
+  const T &back() const { return own_.back(); }  // (owned tables only)
+  const T &ownedAt(size_t i) const { return own_.at(i); }  // (owned tables only: a reference that stays valid)
+};
+using VarTable = Table<VarE, decodeVar, 32>; using SigTable = Table<SigDecl, decodeSig, 32>;
 struct Dict {
-  std::vector<std::string> strs; std::vector<ScopeE> scopes; std::vector<VarE> vars; std::vector<SigDecl> sigs; std::vector<EnumE> enums; std::vector<EnumMem> mems;
+  std::vector<std::string> strs; std::vector<ScopeE> scopes; VarTable vars; SigTable sigs; std::vector<EnumE> enums; std::vector<EnumMem> mems;
+  bool inPlace = false;  // parseMetaBody keeps VARS and SIGD in place (decoded on access) instead of copying them
   // vrsn reasons, sorted by var. They are informational: a broken vrsn section never fails the open; every reason is
   // dropped and reasonsErr says why (a whole-file verification reports it).
   std::vector<VarReason> reasons; std::string reasonsErr;
+  // the section in place (points into the parsed body: valid while the image is), its entry count, and
+  // why it is unusable ("" = usable, or no section). A broken section never fails the parse.
+  const uint8_t *chld = nullptr; uint32_t chldCount = 0; std::string chldErr;
+  bool chldBit = true;  // compat_features bit 2 (set by the reader): with it clear the section is not used, also by the per-page var rule
+  // the META's page checks (owned by the reader; nullptr = the META was checked whole at open), and
+  // set by the reader while it parses the META with them (entries in place, the vrsn and chld var checks, deferred)
+  MetaPages *pages = nullptr; bool pagedParse = false;
 };
 struct SegInfo { uint64_t off = 0, bodyLen = 0, tCut = NONE64, xxh = 0; uint16_t type = 0; uint32_t flags = 0, seq = 0; };
 struct BlockRef { uint64_t off; uint32_t sig, seg, entry; BlockInfo info; };
@@ -104,6 +178,92 @@ struct CheckBits {
   void set(size_t i) const { f[i >> 6].fetch_or(1ull << (i & 63), std::memory_order_release); }
 };
 
+// the per-page checks of one META body. A page is hashed against its msum entry before any
+// byte of it is used; the VARS and SIGD entries that start in a page get the parse checks when that page is first
+// used (entriesOf). A failed page stays failed: no byte of it is used, and error() names it. Flags are atomic: two
+// threads may check the same page once each (the checks are idempotent).
+struct MetaPages {
+  const uint8_t *body = nullptr, *sums = nullptr; uint64_t covered = 0, n = 0; uint32_t shift = MSUM_SHIFT;
+  uint32_t unstored = 0;  // the section's count of META vars with state != 0 (SPEC §II.4.8)
+  const char *what = "META";  // "INDEX" for the index pages, which use hashPage and need only
+  CheckFlags hashed, entries, failed;
+  const Dict *d = nullptr;
+  const uint8_t *vars = nullptr, *sigs = nullptr; uint64_t nVars = 0, nSigs = 0;  // the META's VARS / SIGD in place
+  uint64_t nStr = 0, nSc = 0, nEn = 0;  // what the META's entries may name
+  mutable std::atomic<uint64_t> hashedPages{0};
+  mutable std::atomic<bool> bad{false}; mutable std::mutex em_; mutable std::string err_;
+  bool covers(const uint8_t *p) const { return p >= body && p < body + covered; }
+  void fail(const std::string &m) const { std::lock_guard<std::mutex> l(em_); if (err_.empty()) err_ = m; bad.store(true, std::memory_order_release); }
+  std::string error() const { if (!bad.load(std::memory_order_acquire)) return std::string(); std::lock_guard<std::mutex> l(em_); return err_; }
+  bool hashPage(uint64_t k) const {
+    if (k >= n || failed.get(k)) return false;
+    if (hashed.get(k)) return true;
+    const uint64_t a = k << shift, b = std::min<uint64_t>(covered, (k + 1) << shift);
+    if (xxh64(body + a, b - a) != ld64(sums + 8 * k)) { failed.set(k); fail(std::string(what) + " page " + std::to_string(k) + " checksum mismatch"); return false; }
+    hashed.set(k); hashedPages.fetch_add(1, std::memory_order_relaxed); return true;
+  }
+  // body bytes [off, off + len) hashed (bytes from covered on are the msum section, checked by its own hash)
+  bool need(uint64_t off, uint64_t len) const {
+    if (!len || off >= covered) return true;
+    const uint64_t e = std::min<uint64_t>(covered, off + len);
+    for (uint64_t k = off >> shift; k <= (e - 1) >> shift; k++) if (!hashPage(k)) return false;
+    return true;
+  }
+  bool entriesOf(uint64_t k) const;
+};
+inline bool metaTouch(const MetaPages *g, const uint8_t *p, size_t n) {
+  if (!g->covers(p)) return true;  // not in this META (a META_APPEND, checked whole at open)
+  const uint64_t k = (uint64_t)(p - g->body) >> g->shift;
+  if (!g->entries.get(k) && !g->entriesOf(k)) return false;
+  return g->need((uint64_t)(p - g->body), n);
+}
+inline bool MetaPages::entriesOf(uint64_t k) const {
+  if (failed.get(k) || !hashPage(k)) return false;
+  const uint64_t a = k << shift, b = std::min<uint64_t>(covered, (k + 1) << shift);
+  auto range = [&](const uint8_t *sec, uint64_t cnt, uint64_t &i0, uint64_t &i1) {  // entries (32 B) that start in [a, b)
+    i0 = i1 = 0; if (!sec || !cnt) return; const uint64_t so = (uint64_t)(sec - body);
+    if (b <= so || a >= so + 32 * cnt) return;
+    i0 = a <= so ? 0 : (a - so + 31) / 32; i1 = std::min<uint64_t>(cnt, (b - so + 31) / 32); };
+  auto bad = [&](const std::string &m) { failed.set(k); fail("META page " + std::to_string(k) + ": " + m); return false; };
+  // one SIGD entry's own rules (its pages hashed first); used for the page's entries and for a var's signal, without
+  // going through the table (a page may hold the end of VARS and the start of SIGD: no recursion)
+  auto sigOk = [&](uint64_t i, std::string &m) {
+    const uint8_t *q = sigs + 32 * i; if (!need((uint64_t)(q - body), 32)) { m = "an entry runs into a damaged page"; return false; }
+    SigDecl x = decodeSig(q); std::string e;
+    if (q[8] > 1 || ld16(q + 10) || ld32(q + 20) || ld64(q + 24)) { m = "signal " + std::to_string(i) + ": bad flags or padding"; return false; }
+    if (!x.spec.valid(e)) { m = "signal " + std::to_string(i) + ": " + e; return false; }
+    if (x.blockRows < 1 || x.blockRows > MAX_BLOCK_ROWS_TARGET) { m = "signal " + std::to_string(i) + ": bad block_rows"; return false; }
+    return true; };
+  uint64_t i0, i1; std::string sm;
+  range(sigs, nSigs, i0, i1);
+  for (uint64_t i = i0; i < i1; i++) if (!sigOk(i, sm)) return bad(sm);
+  range(vars, nVars, i0, i1);
+  for (uint64_t i = i0; i < i1; i++) {
+    const uint8_t *q = vars + 32 * i; if (!need((uint64_t)(q - body), 32)) return bad("an entry runs into a damaged page");
+    const VarE x = decodeVar(q); const std::string at = "var " + std::to_string(i) + ": ";
+    if (x.name >= nStr || x.scope >= nSc || x.state > 2 || x.kind > 4 || x.dir > 3 || x.type > 8 || (x.flags & ~1u) || q[25] || q[26] || q[27]) return bad(at + "bad fields");
+    if (x.width() > MAX_BITS) return bad(at + "too wide");
+    if (x.type == 3) { if (x.enm >= nEn) return bad(at + "bad enum"); if (d->enums[x.enm].bits != x.width()) return bad(at + "enum width mismatch"); }
+    else if (x.enm != NONE32) return bad(at + "enum on a non-enum var");
+    if (x.state == VS_STORED) {
+      if (x.signal >= nSigs) return bad(at + "signal out of range");
+      if (!sigOk(x.signal, sm)) return bad(at + "its signal: " + sm);
+      const SigDecl g = decodeSig(sigs + 32ull * x.signal);
+      uint8_t want = x.type <= 4 ? VT_BITS : x.type == 5 ? VT_REAL : x.type == 6 ? VT_STRING : 0xFF;
+      if (want == 0xFF) return bad(at + "this type cannot be stored in v1");
+      if (g.spec.vtype != want || (want == VT_BITS && g.spec.bits != x.width())) return bad(at + "type or width differs from its signal");
+    } else if (x.signal != NONE32) return bad(at + "a var that is not stored names a signal");
+    // moved from the open: a vrsn reason names a var that is not stored; chld: the var is in its scope's range
+    if (x.state == VS_STORED && !d->reasons.empty()) {
+      auto it = std::lower_bound(d->reasons.begin(), d->reasons.end(), (uint32_t)i, [](const VarReason &r, uint32_t v) { return r.var < v; });
+      if (it != d->reasons.end() && it->var == i) return bad(at + "a vrsn reason for a stored var");
+    }
+    if (d->chld && d->chldBit && x.scope < d->chldCount) { const uint8_t *c = d->chld + (uint64_t)CHLD_SZ * x.scope; const uint32_t fv = ld32(c + 8), cv = ld32(c + 12);
+      if (fv == NONE32 || i < fv || i - fv >= cv) return bad(at + "not in its scope's chld var range"); }
+  }
+  entries.set(k); return true;
+}
+
 namespace segdetail {
 static inline bool fail(std::string &err, const std::string &m) { err = m; return false; }
 static inline bool zeros(const uint8_t *p, size_t n) { for (size_t i = 0; i < n; i++) if (p[i]) return false; return true; }
@@ -136,7 +296,7 @@ static inline void addReasons(const uint8_t *p, uint32_t count, uint64_t len, Di
     const uint8_t *q = p + (uint64_t)VRSN_SZ * i; VarReason r{ld32(q), ld16(q + 4), ld32(q + 8)};
     if (ld16(q + 6) || ld32(q + 12)) return bad("entry " + std::to_string(i) + ": pad not 0");
     if (r.var >= d.vars.size()) return bad("entry " + std::to_string(i) + ": var " + std::to_string(r.var) + " not defined");
-    if (d.vars[r.var].state != VS_ABSENT && d.vars[r.var].state != VS_UNSUPPORTED) return bad("var " + std::to_string(r.var) + ": a reason for a stored var");
+    if (!d.pagedParse && d.vars[r.var].state != VS_ABSENT && d.vars[r.var].state != VS_UNSUPPORTED) return bad("var " + std::to_string(r.var) + ": a reason for a stored var");
     if (r.text != NONE32 && r.text >= d.strs.size()) return bad("var " + std::to_string(r.var) + ": text is not a string index");
     if (!add.empty() && r.var <= add.back().var) return bad("entries not in increasing var order");
     add.push_back(r);
@@ -148,15 +308,43 @@ static inline void addReasons(const uint8_t *p, uint32_t count, uint64_t len, Di
 }
 }  // namespace segdetail
 
+namespace segdetail {
+// chld check, over the whole dictionary of the META (O(scopes + vars)): ranges tile the scopes after the top
+// ones and the vars, children name their parent, array scopes come last among siblings, vars name their scope.
+static inline void checkChld(const uint8_t *p, uint32_t count, uint64_t len, Dict &d) {
+  auto bad = [&](const std::string &m) { d.chld = nullptr; d.chldCount = 0; d.chldErr = "chld: " + m; };
+  const uint32_t ns = (uint32_t)d.scopes.size(), nv = (uint32_t)d.vars.size();
+  if ((uint64_t)count * CHLD_SZ != len) return bad("section length is not 16 x count");
+  if (count != ns) return bad("count is not the scope count");
+  uint32_t T = 0; while (T < ns && d.scopes[T].parent == NONE32) T++;
+  uint32_t nextS = T, nextV = 0;
+  for (uint32_t s = 0; s < ns; s++) {
+    const uint8_t *q = p + (uint64_t)CHLD_SZ * s; const uint32_t fs = ld32(q), cs = ld32(q + 4), fv = ld32(q + 8), cv = ld32(q + 12);
+    if (cs) { if (fs != nextS || cs > ns - nextS) return bad("child ranges do not tile the scopes, at scope " + std::to_string(s));
+              bool arr = false; for (uint32_t c = fs; c < fs + cs; c++) { if (d.scopes[c].parent != s) return bad("a child names another parent, at scope " + std::to_string(c));
+                                                                         if (d.scopes[c].kind == 10) arr = true; else if (arr) return bad("an array scope before a sibling, at scope " + std::to_string(c)); }
+              nextS += cs; } else if (fs != NONE32) return bad("first child without children, at scope " + std::to_string(s));
+    if (cv) { if (fv != nextV || cv > nv - nextV) return bad("var ranges do not tile the vars, at scope " + std::to_string(s));
+              if (!d.pagedParse) for (uint32_t v = fv; v < fv + cv; v++) if (d.vars[v].scope != s) return bad("a var names another scope, at var " + std::to_string(v));
+              nextV += cv; } else if (fv != NONE32) return bad("first var without vars, at scope " + std::to_string(s));
+  }
+  if (nextS != ns || nextV != nv) return bad("ranges do not cover every scope and var");
+  d.chld = p; d.chldCount = count; d.chldErr.clear();
+}
+}  // namespace segdetail
+
 // Parses a META / META_APPEND body into d (appending). first = META (STRS, SCOP, VARS, SIGD required).
 static inline bool parseMetaBody(const uint8_t *b, uint64_t len, bool first, Dict &d, std::string &err) {
   using namespace segdetail;
+  // this body parsed with page checks (META only): bytes are hashed per page before they are read
+  const bool paged = d.pagedParse && d.pages && d.pages->body == b; MetaPages *const pg = paged ? d.pages : nullptr;
+  auto need = [&](uint64_t off, uint64_t n) { return !pg || pg->need(off, n); };
   if (len < 8) return fail(err, "meta body too short");
   uint32_t ns = ld32(b); if (ld32(b + 4)) return fail(err, "meta pad not 0");
   if (8 + (uint64_t)SECT * ns > len) return fail(err, "bad meta section count");
   static const uint32_t order[6] = {TAG_STRS, TAG_SCOP, TAG_VARS, TAG_SIGD, TAG_ENUM, TAG_EMEM};
   struct Sec { uint32_t tag, count; uint64_t off, len; } sec[6]; int idx[6] = {-1, -1, -1, -1, -1, -1};
-  uint64_t pos = align8(8 + (uint64_t)SECT * ns); int last = -1; bool anc = false; std::vector<uint32_t> ancTags; Sec vrsn{0, 0, 0, NONE64};
+  uint64_t pos = align8(8 + (uint64_t)SECT * ns); int last = -1; bool anc = false; std::vector<uint32_t> ancTags; Sec vrsn{0, 0, 0, NONE64}, chld{0, 0, 0, NONE64};
   if (!zeros(b + 8 + (uint64_t)SECT * ns, pos - (8 + (uint64_t)SECT * ns))) return fail(err, "meta padding not 0");
   for (uint32_t i = 0; i < ns; i++) {
     const uint8_t *q = b + 8 + (uint64_t)SECT * i; Sec s{ld32(q), ld32(q + 4), ld64(q + 8), ld64(q + 16)};
@@ -164,10 +352,11 @@ static inline bool parseMetaBody(const uint8_t *b, uint64_t len, bool first, Dic
     const uint8_t lo = (uint8_t)s.tag;
     // an ancillary tag (low byte a-z, SPEC §II.4.1) is skipped; ancillary sections follow every known one
     if (o >= 0) { if (anc || o <= last) return fail(err, "meta sections unknown, repeated or out of order"); }
-    else if (lo >= 0x61 && lo <= 0x7A) { anc = true; ancTags.push_back(s.tag); if (s.tag == TAG_VRSN) vrsn = s; }
+    else if (lo >= 0x61 && lo <= 0x7A) { anc = true; ancTags.push_back(s.tag); if (s.tag == TAG_VRSN) vrsn = s; if (s.tag == TAG_CHLD) chld = s; }
     else return fail(err, "meta section tag unknown (not a defined or ancillary tag)");
     if (s.off != pos || s.len > len - pos) return fail(err, "meta section not where the previous one ends");
     uint64_t e = pos + s.len, a = align8(e); if (a > len) return fail(err, "meta section padding past the body");
+    if (!need(e, a - e)) return fail(err, d.pages->error());
     if (!zeros(b + e, a - e)) return fail(err, "meta padding not 0");
     pos = a; if (o >= 0) { sec[o] = s; idx[o] = o; last = o; }
   }
@@ -178,6 +367,8 @@ static inline bool parseMetaBody(const uint8_t *b, uint64_t len, bool first, Dic
   Dict n;  // the additions, checked against d + n
   size_t s0 = d.strs.size(), c0 = d.scopes.size(), v0 = d.vars.size(), g0 = d.sigs.size(), e0 = d.enums.size(), m0 = d.mems.size();
   auto S = [&](int k) -> const Sec * { return idx[k] >= 0 ? &sec[idx[k]] : nullptr; };
+  for (int k = 0; k < 6; k++) if (k != 2 && k != 3 && S(k) && !need(S(k)->off, S(k)->len)) return fail(err, pg->error());  // (VARS, SIGD: per page on use)
+  if (paged && ((vrsn.len != NONE64 && !need(vrsn.off, vrsn.len)) || (chld.len != NONE64 && !need(chld.off, chld.len)))) return fail(err, pg->error());
   if (auto s = S(0)) {
     const uint8_t *p = b + s->off; uint64_t c = s->count;
     if (c > MAX_ITEMS - s0 || 4 * (c + 1) > s->len) return fail(err, "bad string count");
@@ -201,14 +392,14 @@ static inline bool parseMetaBody(const uint8_t *b, uint64_t len, bool first, Dic
   }
   if (auto s = S(3)) {
     if (s->count > MAX_ITEMS - g0 || (uint64_t)s->count * SIGD_SZ != s->len) return fail(err, "bad signal table size");
-    n.sigs.reserve(s->count);
-    for (uint32_t i = 0; i < s->count; i++) {
+    if (!d.inPlace) n.sigs.reserve(s->count);
+    for (uint32_t i = 0; i < (d.inPlace && paged ? 0u : s->count); i++) {
       const uint8_t *q = b + s->off + (uint64_t)SIGD_SZ * i; SigDecl x;
       x.spec.bits = ld32(q); x.spec.vlen = ld32(q + 4); x.spec.fourState = q[8] != 0; x.spec.vtype = q[9]; x.blockRows = ld32(q + 12); x.spec.keyRows = ld32(q + 16);
       if (q[8] > 1 || ld16(q + 10) || ld32(q + 20) || ld64(q + 24)) return fail(err, "bad signal declaration flags or padding");
       if (!x.spec.valid(err)) return fail(err, "signal " + std::to_string(g0 + i) + ": " + err);
       if (x.blockRows < 1 || x.blockRows > MAX_BLOCK_ROWS_TARGET) return fail(err, "bad block_rows");
-      n.sigs.push_back(x);
+      if (!d.inPlace) n.sigs.push_back(x);
     }
   }
   if (auto s = S(5)) {
@@ -224,11 +415,12 @@ static inline bool parseMetaBody(const uint8_t *b, uint64_t len, bool first, Dic
       n.enums.push_back(x);
     }
   } else if (!n.mems.empty()) return fail(err, "enum members without enums");
-  uint64_t nSc = c0 + n.scopes.size(), nSig = g0 + n.sigs.size(), nEn = e0 + n.enums.size();
+  const uint64_t nNewSig = S(3) ? S(3)->count : 0, nNewVar = S(2) ? S(2)->count : 0;
+  uint64_t nSc = c0 + n.scopes.size(), nSig = g0 + nNewSig, nEn = e0 + n.enums.size();
   if (auto s = S(2)) {
     if (s->count > MAX_ITEMS - v0 || (uint64_t)s->count * VAR_SZ != s->len) return fail(err, "bad var table size");
-    n.vars.reserve(s->count);
-    for (uint32_t i = 0; i < s->count; i++) {
+    if (!d.inPlace) n.vars.reserve(s->count);
+    for (uint32_t i = 0; i < (d.inPlace && paged ? 0u : s->count); i++) {
       const uint8_t *q = b + s->off + (uint64_t)VAR_SZ * i;
       VarE x{ld32(q), ld32(q + 4), ld32(q + 8), (int32_t)ld32(q + 12), (int32_t)ld32(q + 16), q[20], q[21], q[22], q[23], q[24], ld32(q + 28)};
       auto at = [&](const char *m) { return "var " + std::to_string(v0 + i) + ": " + m; };  // only on failure
@@ -238,23 +430,29 @@ static inline bool parseMetaBody(const uint8_t *b, uint64_t len, bool first, Dic
       else if (x.enm != NONE32) return fail(err, at("enum on a non-enum var"));
       if (x.state == VS_STORED) {
         if (x.signal >= nSig) return fail(err, at("signal out of range"));
-        const SigDecl &g = x.signal < g0 ? d.sigs[x.signal] : n.sigs[x.signal - g0];
+        const SigDecl g = x.signal < g0 ? d.sigs[x.signal] : d.inPlace ? decodeSig(b + S(3)->off + (uint64_t)SIGD_SZ * (x.signal - g0)) : n.sigs[x.signal - g0];
         uint8_t want = x.type <= 4 ? VT_BITS : x.type == 5 ? VT_REAL : x.type == 6 ? VT_STRING : 0xFF;
         if (want == 0xFF) return fail(err, at("this type cannot be stored in v1"));
         if (g.spec.vtype != want || (want == VT_BITS && g.spec.bits != x.width())) return fail(err, at("type or width differs from its signal"));
       } else if (x.signal != NONE32) return fail(err, at("a var that is not stored names a signal"));
-      n.vars.push_back(x);
+      if (!d.inPlace) n.vars.push_back(x);
     }
   }
+  const bool inPlace = d.inPlace, pagedParse0 = d.pagedParse, chldBit0 = d.chldBit; MetaPages *const pages0 = d.pages;
   if (d.strs.empty() && d.scopes.empty() && d.vars.empty() && d.sigs.empty() && d.enums.empty() && d.mems.empty()) {
     std::vector<VarReason> keep; keep.swap(d.reasons); std::string ke; ke.swap(d.reasonsErr);
     d = std::move(n); d.reasons.swap(keep); d.reasonsErr.swap(ke);  // the first META: no copy
   } else {
     for (auto &x : n.strs) d.strs.push_back(std::move(x));
-    d.scopes.insert(d.scopes.end(), n.scopes.begin(), n.scopes.end()); d.vars.insert(d.vars.end(), n.vars.begin(), n.vars.end());
-    d.sigs.insert(d.sigs.end(), n.sigs.begin(), n.sigs.end()); d.enums.insert(d.enums.end(), n.enums.begin(), n.enums.end()); d.mems.insert(d.mems.end(), n.mems.begin(), n.mems.end());
+    d.scopes.insert(d.scopes.end(), n.scopes.begin(), n.scopes.end()); d.vars.appendOwned(n.vars);
+    d.sigs.appendOwned(n.sigs); d.enums.insert(d.enums.end(), n.enums.begin(), n.enums.end()); d.mems.insert(d.mems.end(), n.mems.begin(), n.mems.end());
   }
+  d.inPlace = inPlace; d.pages = pages0; d.pagedParse = pagedParse0; d.chldBit = chldBit0;
+  if (inPlace) { if (auto s = S(3)) d.sigs.appendInPlace(b + s->off, nNewSig); if (auto s = S(2)) d.vars.appendInPlace(b + s->off, nNewVar); }
   if (vrsn.len != NONE64) segdetail::addReasons(b + vrsn.off, vrsn.count, vrsn.len, d);
+  if (!first) { if (d.chld && ((idx[1] >= 0 && sec[1].count) || (idx[2] >= 0 && sec[2].count))) { d.chld = nullptr; d.chldCount = 0; d.chldErr = "chld: a META_APPEND adds scopes or vars"; }
+                if (chld.len != NONE64 && d.chldErr.empty()) { d.chld = nullptr; d.chldCount = 0; d.chldErr = "chld: only META may have one"; } }
+  else if (chld.len != NONE64) segdetail::checkChld(b + chld.off, chld.count, chld.len, d);
   return true;
 }
 
@@ -264,13 +462,13 @@ class SegReader {
   // scanned. The image
   // must stay valid while it is used; follow() takes a new image of the same, grown file.
   bool open(const uint8_t *m, size_t n, std::string &err) {
-    uint64_t bud = budget_, rt = trailerRetryNs_; const bool strict = strict_, adv = advise_; const uint8_t pf = prefetch_; const int ffd = footFd_; const uint32_t bra = blockRA_; *this = SegReader(); budget_ = bud; trailerRetryNs_ = rt; strict_ = strict; advise_ = adv; prefetch_ = pf; footFd_ = ffd; blockRA_ = bra; m_ = m; n_ = n;
+    uint64_t bud = budget_, rt = trailerRetryNs_; const bool strict = strict_, adv = advise_; const uint8_t pf = prefetch_; const int ffd = footFd_; const uint32_t bra = blockRA_; const bool dip = dictInPlace_, mpc = metaPaged_, ipc = ixPagedReq_; *this = SegReader(); budget_ = bud; trailerRetryNs_ = rt; strict_ = strict; advise_ = adv; prefetch_ = pf; footFd_ = ffd; blockRA_ = bra; dictInPlace_ = dip; dict_.inPlace = dip; metaPaged_ = mpc; ixPagedReq_ = ipc; m_ = m; n_ = n;
     if (const char *z = zstdTooOld()) return fail(err, z);
     if (!checkHeader(err)) return false;
     std::string terr;
     if (n >= FHDR + TRL && openComplete(terr)) { adviseMapped(); return true; }
     if (!fatal_.empty()) { err = fatal_; return false; }  // a valid INDEX lists a segment this reader doesn't support
-    { auto oab = oaBytes_; *this = SegReader(); oaBytes_ = oab; } budget_ = bud; trailerRetryNs_ = rt; strict_ = strict; advise_ = adv; prefetch_ = pf; footFd_ = ffd; blockRA_ = bra; m_ = m; n_ = n; checkHeader(err);  // not complete: start over and scan
+    { auto oab = oaBytes_; *this = SegReader(); oaBytes_ = oab; } budget_ = bud; trailerRetryNs_ = rt; strict_ = strict; advise_ = adv; prefetch_ = pf; footFd_ = ffd; blockRA_ = bra; dictInPlace_ = dip; dict_.inPlace = dip; metaPaged_ = mpc; ixPagedReq_ = ipc; m_ = m; n_ = n; checkHeader(err);  // not complete: start over and scan
     trailerErr_ = terr;
     scan(err);
     if (!fatal_.empty()) { err = fatal_; return false; }
@@ -285,6 +483,8 @@ class SegReader {
     if (complete_) return 0;
     if (!fatal_.empty()) { err = fatal_; return 0; }
     if (n < n_ || ld64(m + 40) != hdr_.fileId) { err = "file shrank or changed identity"; return 0; }
+    if (dict_.inPlace && m != m_) { dict_.vars.rebase(m_, m); dict_.sigs.rebase(m_, m); }  // views into the old image
+    if (dict_.chld && m != m_) dict_.chld = m + (dict_.chld - m_);
     m_ = m; n_ = n; size_t before = segs_.size(); scan(err);
     if (!fatal_.empty()) { err = fatal_; return (uint32_t)(segs_.size() - before); }
     if (!complete_ && n >= nextOff_ + TRL) tryTrailer();
@@ -298,6 +498,8 @@ class SegReader {
   // write, append to or continue this file from this reader's view of it.
   bool readOnly() const { return (hdr_.roCompat & ~KNOWN_RO_COMPAT) != 0; }
   // What verify() could not check (CONFORMANCE R-RES-4): "" or "partial: unknown ro_compat bits 0x..".
+  // after verify(), the report line for a file with compat bit 4 whose page sums are unusable ("" if none)
+  const std::string &verifyNote() const { return ixpsNote_; }
   std::string verifyPartial() const {
     const uint32_t u = hdr_.roCompat & ~KNOWN_RO_COMPAT; if (!u) return "";
     char b[64]; snprintf(b, sizeof b, "partial: unknown ro_compat bits 0x%x", u); return b;
@@ -314,6 +516,48 @@ class SegReader {
     return o;
   }
   const Dict &dict() const { return dict_; }
+  // VARS and SIGD are decoded on access from the image instead of copied at
+  // open. Set before open(); kept across opens.
+  void setDictInPlace(bool on) { dictInPlace_ = on; dict_.inPlace = on; }
+  // with compat bit 3 and a usable msum section, open checks the META per page as it is used
+  // (needs setDictInPlace) instead of whole. metaPageError(): "" or the first page that failed (nothing of it was
+  // used; requests that need it fail). metaPaged(): the open used the pages. msumError(): why it did not.
+  void setMetaPageCheck(bool on) { metaPaged_ = on; }
+  bool metaPaged() const { return (bool)pages_; }
+  std::string metaPageError() const { return pages_ ? pages_->error() : std::string(); }
+  std::string msumError() const { return msumErr_; }
+  uint64_t metaPagesHashed() const { return pages_ ? pages_->hashedPages.load() : 0; }
+  uint64_t metaPageCount() const { return pages_ ? pages_->n : 0; }
+  // verify(): with compat bit 3, the META's msum section is usable and every page_xxh64 matches; with
+  // the page checks in use, every page's entries pass too (verifyPages). Without the bit, a section is ignored.
+  bool verifyMsum(std::string &err) const {
+    if (pages_) return verifyPages(err);
+    if (segs_.empty() || segs_[0].type != SEG_META) return true;
+    if (!(hdr_.compat & COMPAT_MSUM)) { if (hasMsum(m_ + segs_[0].off + SEGH, segs_[0].bodyLen)) return segdetail::fail(err, "msum: section present but compat_features bit 3 is clear"); return true; }
+    SegReader t; t.dict_.inPlace = false; const uint8_t *b = m_ + segs_[0].off + SEGH;
+    if (!t.setupPages(b, segs_[0].bodyLen)) return segdetail::fail(err, t.msumErr_.empty() ? "msum: unusable" : t.msumErr_);
+    for (uint64_t k = 0; k < t.pages_->n; k++) if (!t.pages_->hashPage(k)) return segdetail::fail(err, "msum: " + t.pages_->error());
+    if (!unstoredOk(b, segs_[0].bodyLen, t.pages_->unstored, err)) return false;
+    return true;
+  }
+  // verify(): every page of the META against msum and every entry check (the whole-segment checksum is checked too)
+  bool verifyPages(std::string &err) const {
+    if (!pages_) return true;
+    for (uint64_t k = 0; k < pages_->n; k++) if (!pages_->entriesOf(k)) return segdetail::fail(err, pages_->error());
+    return unstoredOk(pages_->body, segs_[0].bodyLen, pages_->unstored, err);
+  }
+  // the msum section's unstored count equals the META's vars with state != 0 (body b of len bytes, every page hashed)
+  static bool unstoredOk(const uint8_t *b, uint64_t len, uint32_t want, std::string &err) {
+    const uint32_t ns = ld32(b); uint64_t got = 0;
+    for (uint32_t i = 0; i < ns; i++) { const uint8_t *q = b + 8 + (uint64_t)SECT * i; if (ld32(q) != TAG_VARS) continue;
+      const uint64_t off = ld64(q + 8), c = ld32(q + 4); if (off > len || c * VAR_SZ > len - off) return segdetail::fail(err, "msum: VARS out of the body");
+      for (uint64_t v = 0; v < c; v++) got += b[off + VAR_SZ * v + 20] != VS_STORED; }
+    if (got != want) return segdetail::fail(err, "msum: unstored is " + std::to_string(want) + ", the META has " + std::to_string(got) + " vars that are not stored");
+    return true;
+  }
+  // with page checks in use: the META's count of vars that are not stored, from its msum section (no VARS page is read),
+  // and the number of META vars; false otherwise
+  bool metaUnstored(uint32_t &unstored, uint64_t &metaVars) const { if (!pages_) return false; unstored = pages_->unstored; metaVars = pages_->nVars; return true; }
   // Absent-var reasons (SPEC §II.4.7). reasonsError(): empty when the file's reasons are usable (or it has none), else
   // why every reason was dropped. varReason(): false when var has no (usable) reason.
   std::string reasonsError() const {
@@ -321,6 +565,10 @@ class SegReader {
     if (!dict_.reasons.empty() && !(hdr_.compat & COMPAT_VRSN)) return "vrsn: reasons present but compat_features bit 1 is clear";
     return "";
   }
+  // the section's entries when they are usable (compat bit 2 set, section checked), else nullptr; a
+  // reader then builds the ranges itself. chldError(): why a present section is not used ("" = used, or none).
+  const uint8_t *childRanges() const { return (hdr_.compat & COMPAT_CHLD) && dict_.chld ? dict_.chld : nullptr; }
+  std::string chldError() const { if (!dict_.chldErr.empty()) return dict_.chldErr; if (dict_.chld && !(hdr_.compat & COMPAT_CHLD)) return "chld: section present but compat_features bit 2 is clear"; return ""; }
   bool varReason(uint32_t var, uint16_t &code, uint32_t &text) const {
     if (dict_.reasons.empty() || !reasonsError().empty()) return false;
     auto it = std::lower_bound(dict_.reasons.begin(), dict_.reasons.end(), var, [](const VarReason &r, uint32_t v) { return r.var < v; });
@@ -336,7 +584,7 @@ class SegReader {
   // Trailer's t_end. O(signals) over the INDEX in memory, nothing per block; for opens that must not serve a file
   // whose t_end is before its data. false + err names the first signal past it.
   bool tEndCoversIndex(std::string &err) const {
-    if (!complete_ || !gx_) return true;
+    if (!complete_ || !gx_ || ixp_) return true;  // (per signal, checkBlocks and sxCheck's empty-signal rule)
     for (uint32_t i = 0, N = nSignals(); i < N; i++) { const SigSum g = sigX(i); if (g.n && g.tLast > tEnd_) { err = "signal " + std::to_string(i) + ": block ends after t_end"; return false; } }
     return true;
   }
@@ -353,6 +601,15 @@ class SegReader {
   const std::string &unsupported() const { return fatal_; }
   const std::vector<SegInfo> &segments() const { return segs_; }
   uint32_t nSignals() const { return (uint32_t)dict_.sigs.size(); }
+  // with compat bit 4 and a usable page sum segment, open checks the INDEX head
+  // (counts, every SegX against its segment's frame), BlkX and DoffX, and each signal's SigX on first use (sxCheck).
+  // Set before open(). indexPaged(): the open used the pages; ixpsError(): why it did not.
+  void setIndexPageCheck(bool on) { ixPagedReq_ = on; }
+  bool indexPaged() const { return (bool)ixp_; }
+  const std::string &ixpsError() const { return ixpsErr_; }
+  uint64_t indexPagesHashed() const { return ixp_ ? ixp_->hashedPages.load() : 0; }
+  uint64_t indexPageCount() const { return ixp_ ? ixp_->n : 0; }
+  uint64_t nLodSigs() const { uint64_t k = 0; for (const LodSeg &L : lodSegs_) k += L.n; return k; }
   // Signals and blocks. A complete file is read in place from its INDEX (nothing per block is copied);
   // each signal's index entries are checked the first time the signal is used (checkSignal); a DATA footer is checked
   // whole the first time a read could be served without a block in it between two of the signal's blocks, or before
@@ -378,7 +635,17 @@ class SegReader {
       return true;
     }
     if (i >= nSignals()) return segdetail::fail(err, "no such signal");
+    if (ixp_ && !sxCheck(i, err)) return false;  // its SigX (and below, its target's) from checked pages
     uint32_t d = dataOf(i);
+    if (ixp_ && d != i && !sxCheck(d, err)) return false;
+    if (pages_) {  // the signal's declaration (and its target's) is from a checked page before any read uses it
+      for (uint32_t j : {i, d}) { const uint8_t *q = dict_.sigs.where(j); if (q && !metaTouch(pages_.get(), q, SIGD_SZ)) return segdetail::fail(err, "the file is damaged (" + pages_->error() + "); run the full check of the file"); }
+    }
+    if (pages_ && d != i) {  // a REF signal's spec equals its target's (at open without msum)
+      const SigSpec a = dict_.sigs[i].spec, bsp = dict_.sigs[d].spec; std::string pe = pages_->error();
+      if (!pe.empty() && pages_->failed.get((uint64_t)(dict_.sigs.where(i) - pages_->body) >> pages_->shift)) return segdetail::fail(err, pe);
+      if (a.vtype != bsp.vtype || a.bits != bsp.bits || a.fourState != bsp.fourState || a.keyRows != bsp.keyRows) return segdetail::fail(err, "REF signal " + std::to_string(i) + " differs from its target");
+    }
     auto omitted = [&] { return segdetail::fail(err, "signal " + std::to_string(d) + ": a DATA footer holds a block of it the INDEX leaves out"); };
     if (footBad_.get(d)) return omitted();  // found later by another footer check: the signal fails from then on
     if (sigOk_.get(d)) return true;
@@ -590,6 +857,18 @@ class SegReader {
       if (xxh64(h, SEGH + s.bodyLen + 24) != s.xxh) return segdetail::fail(err, "segment " + std::to_string(s.seq) + " checksum mismatch");
     }
     if (std::string re = reasonsError(); !re.empty()) return segdetail::fail(err, re);  // the open used none of them
+    if (std::string ce = chldError(); !ce.empty()) return segdetail::fail(err, ce);  // an unusable section is reported
+    if (!verifyMsum(err)) return false;  // (CONFORMANCE R-RES-4)
+    if (ixp_) {  // the INDEX whole (open checked it per page) and every page sum
+      const uint8_t *h = m_ + ixSeg_.off; if (xxh64(h, SEGH + ixSeg_.bodyLen + 24) != ixSeg_.xxh) return segdetail::fail(err, "INDEX checksum mismatch");
+      for (uint64_t k = 0; k < ixp_->n; k++) if (!ixp_->hashPage(k)) return segdetail::fail(err, ixp_->error());
+    }
+    ixpsNote_.clear();  // bit 4 set but the page sums unusable is a report line, not a failure (readers fall back)
+    if (!ixp_ && complete_ && (hdr_.compat & COMPAT_IXPS)) {
+      std::string why; auto g = probeIxPages(m_ + ixSeg_.off + SEGH, ixSeg_.bodyLen, (uint32_t)segs_.size(), why);
+      if (g) for (uint64_t k = 0; k < g->n; k++) if (!g->hashPage(k)) { why = g->error(); break; }
+      if (!why.empty()) ixpsNote_ = "bit 4 set but the index page checksums are unusable: " + why;
+    }
     for (uint32_t i = 0; i < nSignals(); i++) if (!checkSignal(i, err)) return false;
     if (complete_) {  // every footer entry is named by exactly one BlkX: each is found, and the counts are equal
       uint64_t fb = 0;
@@ -660,6 +939,44 @@ class SegReader {
   CheckFlags tailOk_;  // complete files: signals whose footers past their last block were checked (gapChecked, strict)
   CheckBits gapOk_;  // complete files: BlkX entries whose gap from the signal's block before was checked (gapChecked)
   bool strict_ = false;  // setStrict
+  bool dictInPlace_ = false;  // setDictInPlace
+  bool metaPaged_ = false;  // setMetaPageCheck
+  bool ixPagedReq_ = false; std::shared_ptr<MetaPages> ixp_; std::string ixpsErr_; mutable std::string ixpsNote_; mutable CheckFlags sxOk_; SegInfo ixSeg_;  // setIndexPageCheck: the index page checks, or why the page sum segment was not used
+  std::shared_ptr<MetaPages> pages_; std::string msumErr_;  // the META's page checks, or why the msum section was not used
+  // set up the page checks of the META body b (len bytes) from its last section, an msum one. Only the
+  // section table is read before it is checked: it locates msum, msum checks itself, then the pages that hold the
+  // table are hashed. false (msumErr_ says why) = check the META whole, as without the section.
+  // the unstored field of the last section of a META body when it is an msum section of at least 8 bytes
+  static bool msumUnstoredField(const uint8_t *b, uint64_t len, uint32_t &v) {
+    if (len < 8) return false; const uint32_t ns = ld32(b); if (!ns || 8 + (uint64_t)SECT * ns > len) return false;
+    const uint8_t *q = b + 8 + (uint64_t)SECT * (ns - 1); const uint64_t off = ld64(q + 8), sl = ld64(q + 16);
+    if (ld32(q) != TAG_MSUM || off > len || sl > len - off || sl < 8) return false;
+    v = ld32(b + off + 4); return true;
+  }
+  // a section tagged msum in a META body (whatever its contents)
+  static bool hasMsum(const uint8_t *b, uint64_t len) {
+    if (len < 8) return false; const uint32_t ns = ld32(b); if (8 + (uint64_t)SECT * ns > len) return false;
+    for (uint32_t i = 0; i < ns; i++) if (ld32(b + 8 + (uint64_t)SECT * i) == TAG_MSUM) return true;
+    return false;
+  }
+  bool setupPages(const uint8_t *b, uint64_t len) {
+    using namespace segdetail;
+    auto no = [&](const char *m) { msumErr_ = std::string("msum: ") + m; pages_.reset(); return false; };
+    if (len < 8) return no("body too short");
+    const uint32_t ns = ld32(b); if (!ns || 8 + (uint64_t)SECT * ns > len) return no("bad section count");
+    const uint8_t *q = b + 8 + (uint64_t)SECT * (ns - 1); const uint64_t off = ld64(q + 8), sl = ld64(q + 16);
+    if (ld32(q) != TAG_MSUM) return no("not the last section");
+    if (off > len || sl > len - off || sl < 24 || (off & 7)) return no("section out of the body");
+    const uint8_t *m = b + off; const uint32_t sh = ld32(m); const uint64_t cov = ld64(m + 8);
+    if (sh != MSUM_SHIFT || cov != off) return no("bad header");
+    const uint64_t np = (cov + (1ull << sh) - 1) >> sh;
+    if (sl != 16 + 8 * np + 8 || ld32(q + 4) != np) return no("length is not 16 + 8 x pages + 8");
+    if (xxh64(m, sl - 8) != ld64(m + sl - 8)) return no("its own checksum differs");
+    auto g = std::make_shared<MetaPages>(); g->body = b; g->sums = m + 16; g->covered = cov; g->n = np; g->shift = sh; g->d = &dict_;
+    g->hashed.assign(np); g->entries.assign(np); g->failed.assign(np); g->unstored = ld32(m + 4);
+    if (!g->need(0, align8(8 + (uint64_t)SECT * ns))) { msumErr_ = g->error(); pages_.reset(); return false; }  // a damaged table: checked whole (and refused)
+    pages_ = g; msumErr_.clear(); return true;
+  }
   bool advise_ = true;  // setMapAdvice
   uint8_t prefetch_ = FOOTER_PREFETCH_SYNC;  // setFooterPrefetch / setFooterPrefetchMode
   int footFd_ = -1;  // setFooterFd
@@ -730,6 +1047,7 @@ class SegReader {
   struct LodAt { const uint8_t *sig = nullptr, *lev = nullptr, *ent = nullptr, *body = nullptr; };
   bool lodAt(uint32_t i, LodAt &a, std::string &err) const {
     a = LodAt(); if (!lodGx_) return true;
+    if (ixp_ && !checkSignal(i, err)) return false;
     const uint32_t g = ld32(lodGx_ + (uint64_t)SIGX * dataOf(i) + 60); if (g == NONE32) return true;
     uint32_t k = 0; while (k + 1 < lodSegs_.size() && lodSegs_[k + 1].first <= g) k++;
     if (k >= lodSegs_.size() || g - lodSegs_[k].first >= lodSegs_[k].n) return fail(err, "SigX.lod names no LodSig");
@@ -754,6 +1072,7 @@ class SegReader {
     uint64_t levs = 0, chunks = 0;
     for (uint32_t j = 0; j < ns; j++) {
       const uint8_t *q = sg + (uint64_t)LODSIG * j; const uint32_t sig = ld32(q), nlev = ld32(q + 4); const uint64_t base = ld64(q + 16);
+      if (ixp_ && sig < nSignals()) { std::string e2; if (!sxCheck(sig, e2)) return fail(err, e2); }
       if (sig >= nSignals() || lodGx_[(uint64_t)SIGX * sig + 52] != 0 || ld32(lodGx_ + (uint64_t)SIGX * sig + 60) != L.first + j) return fail(err, "LodSig " + std::to_string(L.first + j) + " names a signal whose SigX.lod isn't it");
       if (j && sig <= ld32(sg + (uint64_t)LODSIG * (j - 1))) return fail(err, "LodSigs not in signal order");
       if (!nlev || nlev > MAX_LOD_LEVELS || !base || ld64(q + 24) || (nlev > 1 && base > (~0ull >> (2 * (nlev - 1))))) return fail(err, "bad LodSig " + std::to_string(L.first + j));
@@ -875,6 +1194,7 @@ class SegReader {
   // Whether signal sig's BlkX range holds the entry (seg, k) at absolute offset off (the range ascends by offset).
   bool named(uint32_t sig, uint32_t seg, uint32_t k, uint64_t off) const {
     if (sig >= nSignals()) return false;
+    if (ixp_) { std::string e; if (!sxCheck(sig, e)) return false; }
     const uint8_t *q = gx_ + (uint64_t)SIGX * sig; if (q[52] == 1) return false;
     uint64_t lo = ld64(q + 40), hi = lo + ld32(q + 48); if (hi > nbl_) return false;
     while (lo < hi) { uint64_t md = lo + (hi - lo) / 2; if (ld64(bx_ + (uint64_t)BLKX * md + 32) < off) lo = md + 1; else hi = md; }
@@ -907,7 +1227,7 @@ class SegReader {
   }
 
   // Segment framing at o (no body parse). Fills s; false if it is not a complete segment.
-  bool frame(uint64_t o, uint32_t seq, SegInfo &s, std::string &err, bool *unsup = nullptr) const {
+  bool frame(uint64_t o, uint32_t seq, SegInfo &s, std::string &err, bool *unsup = nullptr, bool hashBody = true) const {
     if (o > n_ || n_ - o < SEGH + SEGE) return fail(err, "short segment");
     const uint8_t *p = m_ + o;
     if (ld32(p) != SEG_MAGIC || ld16(p + 6) != SEGH) return fail(err, "bad segment magic");
@@ -918,7 +1238,7 @@ class SegReader {
     const uint8_t *e = p + SEGH + s.bodyLen;
     if (ld32(e) != END_MAGIC || ld32(e + 4) != s.seq || ld64(e + 8) != o) return fail(err, "bad segment end");
     s.tCut = ld64(e + 16); s.xxh = ld64(e + 24);
-    if (xxh64(p, SEGH + s.bodyLen + 24) != s.xxh) return fail(err, "segment checksum mismatch");  // SegHdr + body + SegEnd up to t_cut
+    if (hashBody && xxh64(p, SEGH + s.bodyLen + 24) != s.xxh) return fail(err, "segment checksum mismatch");  // SegHdr + body + SegEnd up to t_cut (the INDEX per page)
     // a complete segment: a type or flag rule it breaks means a writer this reader doesn't support, not a torn file
     if (unsup) { std::string u = unsupportedType(s.type, ld32(p + 12)); if (!u.empty()) { *unsup = true; return fail(err, "segment " + std::to_string(s.seq) + ": " + u); } }
     if (knownType(s.type) && s.type != SEG_DATA && s.tCut != NONE64) return fail(err, "time cut on a segment that is not DATA");  // unknown OPTIONAL types: skipped whole
@@ -1001,7 +1321,7 @@ class SegReader {
       else if (segnbSeen_ && s.type != SEG_INDEX) { e = "a segment other than the INDEX after SEGNB"; ok = false; }
       if (ok && (s.type == SEG_META || s.type == SEG_META_APPEND)) {
         // parseMetaBody changes dict_ only when the whole body is valid
-        ok = parseMetaBody(m_ + s.off + SEGH, s.bodyLen, s.type == SEG_META, dict_, e);
+        dict_.chldBit = (hdr_.compat & COMPAT_CHLD) != 0; ok = parseMetaBody(m_ + s.off + SEGH, s.bodyLen, s.type == SEG_META, dict_, e);
         if (ok) { sums_.resize(dict_.sigs.size()); sblk_.resize(dict_.sigs.size()); metaSeen_ = true; }
       } else if (ok && s.type == SEG_DATA) {
         DataPart p; ok = parseData(s, (uint32_t)segs_.size(), p, e); if (ok) commitData(s, p);
@@ -1213,6 +1533,56 @@ class SegReader {
     BlockRef r; uint64_t off, res; segdetail::parseEnt(bx_ + (uint64_t)BLKX * k, r.info, r.sig, off, res);
     r.seg = (uint32_t)res; r.entry = (uint32_t)(res >> 32); r.off = off; return r;
   }
+  // the first BlkX at or after signal s (BlkX is in signal order: checked at open)
+  uint64_t blkLower(uint64_t s) const { uint64_t lo = 0, hi = nbl_; while (lo < hi) { uint64_t md = lo + (hi - lo) / 2; if (ld32(bx_ + (uint64_t)BLKX * md) < s) lo = md + 1; else hi = md; } return lo; }
+  // signal i's SigX, from checked pages, against the rules fast open checks for every signal without
+  // the pages (its fields; a codec-0 signal's range is exactly the BlkX entries that name it; a REF entry names no
+  // block and equals its target); once per signal. A damaged page: "the file is damaged (...)".
+  bool sxCheck(uint32_t i, std::string &err) const {
+    if (!ixp_ || sxOk_.get(i)) return true;
+    auto dmg = [&] { return segdetail::fail(err, "the file is damaged (" + ixp_->error() + "); run the full check of the file"); };
+    if (!ixp_->need((uint64_t)SIGX * i, SIGX)) return dmg();
+    const uint8_t *q = gx_ + (uint64_t)SIGX * i; const SigSum g = sigAt(gx_, i); const uint64_t first = ld64(q + 40); const uint32_t nb = ld32(q + 48);
+    if (q[53] || ld16(q + 54) || ld64(q + 64) || ld64(q + 72) || g.codec > 1 || (g.lod != NONE32 && g.lod >= nLodSigs())) return segdetail::fail(err, "signal " + std::to_string(i) + ": bad signal index entry");
+    const uint64_t lo = blkLower(i), hi = blkLower((uint64_t)i + 1);
+    if (g.codec == 1) {
+      if (nb || first || g.ref >= nSignals() || g.ref == i || g.lod != NONE32 || lo != hi) return segdetail::fail(err, "signal " + std::to_string(i) + ": bad REF entry");
+      if (!ixp_->need((uint64_t)SIGX * g.ref, SIGX)) return dmg();
+      const SigSum r = sigAt(gx_, g.ref); const SigSpec a = dict_.sigs[i].spec, bsp = dict_.sigs[g.ref].spec;
+      if (r.codec != 0 || a.vtype != bsp.vtype || a.bits != bsp.bits || a.fourState != bsp.fourState || a.keyRows != bsp.keyRows || g.n != r.n || g.nNorm != r.nNorm || g.t0 != r.t0 || g.tLast != r.tLast || g.hash != r.hash)
+        return segdetail::fail(err, "REF signal " + std::to_string(i) + " differs from its target");
+    } else {
+      if (g.ref != NONE32 || first != lo || nb != hi - lo) return segdetail::fail(err, "signal " + std::to_string(i) + ": signal index block range wrong");
+      if (g.nNorm > g.n || (!nb && (g.n || g.t0 || g.tLast || g.hash != HASH_INIT))) return segdetail::fail(err, "signal " + std::to_string(i) + ": summary differs from its blocks");
+    }
+    sxOk_.set(i); return true;
+  }
+  // probeIxPages: the INDEX page sum segment named in the (not yet checked) SegX list, framed and checked by its
+  // own checksum, its entry equal to its frame, SEGNB present (SPEC §II.8.7); nullptr + why = not usable. It changes
+  // nothing in the reader: verify() uses it too, to report an unusable segment in a file with compat bit 4.
+  std::shared_ptr<MetaPages> probeIxPages(const uint8_t *b, uint64_t len, uint32_t ns, std::string &why) const {
+    auto no = [&](const std::string &m) { why = m; return std::shared_ptr<MetaPages>(); };
+    const uint8_t *sx = b + 24; uint32_t k = ns;
+    for (uint32_t j = 0; j < ns; j++) if (ld16(sx + (uint64_t)SEGX * j + 8) == SEG_IXPS) { if (k != ns) return no("two segments"); k = j; }
+    if (k == ns) return no("no segment");
+    if (ld16(sx + (uint64_t)SEGX * (ns - 1) + 8) != SEG_SEGNB) return no("no SEGNB before the INDEX");  // (SPEC §II.8.7: the open needs SEGNB to check n_blocks)
+    const uint8_t *q = sx + (uint64_t)SEGX * k; SegInfo ps; std::string e;
+    if (!frame(ld64(q), k, ps, e)) return no(e);
+    if (ps.type != SEG_IXPS || ps.flags != SF_OPTIONAL || ld16(q + 10) != ps.flags || ld32(q + 12) != ps.seq || ld64(q + 16) != ps.bodyLen || ld64(q + 24) != ps.tCut || ld64(q + 32) != ps.xxh) return no("its INDEX entry differs from its frame");
+    const uint8_t *pb = m_ + ps.off + SEGH; if (ps.bodyLen < 16) return no("body too short");
+    const uint32_t sh = ld32(pb), np = ld32(pb + 4); const uint64_t from = ld64(pb + 8);
+    if (sh != MSUM_SHIFT || from != 24 + (uint64_t)SEGX * ns || from > len) return no("bad header");
+    if (np != ((len - from) + (1ull << sh) - 1) >> sh || ps.bodyLen != 16 + 8ull * np) return no("page count does not match the INDEX");
+    auto g = std::make_shared<MetaPages>(); g->body = b + from; g->covered = len - from; g->sums = pb + 16; g->n = np; g->shift = sh; g->what = "INDEX";
+    g->hashed.assign(np); g->entries.assign(np); g->failed.assign(np);
+    why.clear(); return g;
+  }
+  // setupIxPages: false + ixpsErr_ = the INDEX is checked whole instead
+  bool setupIxPages(const uint8_t *b, uint64_t len, uint32_t ns) {
+    std::string why; ixp_ = probeIxPages(b, len, ns, why);
+    if (!ixp_) { ixpsErr_ = "INDEX page sums: " + why; return false; }
+    ixpsErr_.clear(); return true;
+  }
   // Signal i's BlkX range against SPEC §II.6.1-7.3 and §II.8 (what fast open used to check for every signal).
   bool checkBlocks(uint32_t i, std::string &err) const {
     const SigSum g = sigX(i); const uint8_t *q = gx_ + (uint64_t)SIGX * i; const uint64_t first = ld64(q + 40); const uint32_t nb = ld32(q + 48);
@@ -1244,8 +1614,10 @@ class SegReader {
     if (nseg < 2 || tEnd_ < hdr_.tBegin) return fail(err, "bad trailer fields");
     // the INDEX frame: its checksum reads all of it. Advised only when its SegHdr frames exactly [io, n - TRL)
     // (frame() checks the rest), so a crafted offset can't advise the file.
-    if (io <= n_ - TRL && n_ - TRL - io >= SEGH + SEGE && ld32(m_ + io) == SEG_MAGIC && ld64(m_ + io + 16) == n_ - TRL - io - SEGH - SEGE) openAhead(io, n_ - io);
-    SegInfo ix; bool unsup = false; if (!frame(io, nseg - 1, ix, err, &unsup)) return fail(err, "INDEX: " + err);
+    const bool ixTry = ixPagedReq_ && (hdr_.compat & COMPAT_IXPS);  // the INDEX per page (no read-ahead of all of it)
+    if (!ixTry && io <= n_ - TRL && n_ - TRL - io >= SEGH + SEGE && ld32(m_ + io) == SEG_MAGIC && ld64(m_ + io + 16) == n_ - TRL - io - SEGH - SEGE) openAhead(io, n_ - io);
+    SegInfo ix; bool unsup = false; if (!frame(io, nseg - 1, ix, err, &unsup, !ixTry)) return fail(err, "INDEX: " + err);
+    if (ixTry && !setupIxPages(m_ + io + SEGH, ix.bodyLen, nseg - 1) && !frame(io, nseg - 1, ix, err, &unsup)) return fail(err, "INDEX: " + err);  // (no usable page sums: the whole INDEX)
     sumsOk_ = true;  // the Trailer's and the INDEX's checksums hold
     if (ix.type != SEG_INDEX || ix.off + SEGH + ix.bodyLen + SEGE != n_ - TRL || ix.xxh != ld64(t + 48)) return fail(err, "trailer doesn't point at the INDEX");
     const uint8_t *b = m_ + io + SEGH; uint64_t len = ix.bodyLen;
@@ -1276,13 +1648,28 @@ class SegReader {
       // The INDEX is covered by its own checksum and every block by its xxh64, so open does not check the other
       // segments' framing; verify() does. META is parsed; DATA segments are not read.
       const uint8_t *h = m_ + s.off;
+      if (ixp_) {  // the SegX list is not covered by a page sum; each entry equals its segment's frame
+        const uint8_t *e = h + SEGH + s.bodyLen;
+        if (!segHdrOk(s) || ld32(e) != END_MAGIC || ld32(e + 4) != s.seq || ld64(e + 8) != s.off || ld64(e + 16) != s.tCut || ld64(e + 24) != s.xxh) return fail(err, "INDEX: segment " + std::to_string(k) + "'s entry differs from its frame");
+      }
       if (s.type == SEG_META || s.type == SEG_META_APPEND || s.type == SEG_SEGNB) {  // the segments open reads: their SegHdr too
         std::string u2 = unsupportedType(s.type, ld32(h + 12)); if (!u2.empty()) { fatal_ = "segment " + std::to_string(k) + ": " + u2; return fail(err, fatal_); }
         if (!segHdrOk(s)) return fail(err, "segment " + std::to_string(k) + ": SegHdr differs from the INDEX");
       }
       if (s.type == SEG_META || s.type == SEG_META_APPEND) {
-        if (xxh64(h, SEGH + s.bodyLen + 24) != s.xxh) return fail(err, "META checksum mismatch");
-        if (!parseMetaBody(h + SEGH, s.bodyLen, s.type == SEG_META, dict_, err)) return false;
+        const bool paged = s.type == SEG_META && metaPaged_ && dictInPlace_ && (hdr_.compat & COMPAT_MSUM) && setupPages(h + SEGH, s.bodyLen);
+        if (!paged && xxh64(h, SEGH + s.bodyLen + 24) != s.xxh) return fail(err, "META checksum mismatch");
+        if (paged) { dict_.pages = pages_.get(); dict_.pagedParse = true; }
+        dict_.chldBit = (hdr_.compat & COMPAT_CHLD) != 0; const bool pok = parseMetaBody(h + SEGH, s.bodyLen, s.type == SEG_META, dict_, err); dict_.pagedParse = false;
+        if (!pok) return false;
+        if (!paged && s.type == SEG_META && (hdr_.compat & COMPAT_MSUM)) {  // checked whole: an msum section whose unstored count differs from VARS is unusable
+          std::string ue; const uint8_t *mb = h + SEGH; uint32_t want = 0;
+          if (msumUnstoredField(mb, s.bodyLen, want) && !unstoredOk(mb, s.bodyLen, want, ue)) msumErr_ = ue; }
+        if (paged) {  // the META's tables in place, and what their entries may name
+          MetaPages &g = *pages_; g.vars = dict_.vars.where(0); g.sigs = dict_.sigs.where(0); g.nVars = dict_.vars.size(); g.nSigs = dict_.sigs.size();
+          g.nStr = dict_.strs.size(); g.nSc = dict_.scopes.size(); g.nEn = dict_.enums.size();
+          dict_.vars.setGuard(&g); dict_.sigs.setGuard(&g);
+        }
       }
       if (s.type == SEG_SEGNB) {  // last before the INDEX; n = n_segments, pad 0, its own count 0, zero padding
         if (k + 1 != ns) return fail(err, "SEGNB is not the last segment before the INDEX");
@@ -1310,6 +1697,11 @@ class SegReader {
     // A file without SEGNB (written before it) gets no open check: a block the INDEX leaves out is found by the
     // footer checks before a read that could miss it (gapChecked; the signal then fails, footBad_; past a signal's
     // last block in strict mode only), and by verify().
+    if (ixp_) {  // BlkX and DoffX from checked pages, BlkX in signal order; SEGNB proves n_blocks
+      if (!segNb) return fail(err, "INDEX page sums need SEGNB");
+      if (!ixp_->need((uint64_t)SIGX * nsig, (uint64_t)BLKX * nbl + (uint64_t)DENT * ndo)) return fail(err, "INDEX: " + ixp_->error());
+      for (uint64_t k = 0; k < nbl; k++) { const uint32_t sg = ld32(bx + (uint64_t)BLKX * k); if (sg >= nsig || (k && sg < ld32(bx + (uint64_t)BLKX * (k - 1)))) return fail(err, "INDEX: BlkX not in signal order"); }
+    }
     if (segNb) {
       std::vector<uint64_t> first(ns + 1, 0);
       for (uint32_t k = 0; k < ns; k++) { uint32_t c = ld32(segNb + 4ull * k);
@@ -1326,8 +1718,8 @@ class SegReader {
     }
     if (nsig != dict_.sigs.size()) return fail(err, "INDEX signal count differs from the dictionary");
     // SigX: O(signals) here; each signal's BlkX range is checked on first use (checkSignal)
-    uint64_t expectFirst = 0;
-    for (uint32_t i = 0; i < nsig; i++) {
+    uint64_t expectFirst = ixp_ ? nbl : 0;
+    for (uint32_t i = 0; i < nsig && !ixp_; i++) {  // (per signal on first use, sxCheck)
       const uint8_t *q = gx + (uint64_t)SIGX * i; SigSum g = sigAt(gx, i);
       uint64_t first = ld64(q + 40); uint32_t nb = ld32(q + 48);
       if (q[53] || ld16(q + 54) || ld64(q + 64) || ld64(q + 72) || g.codec > 1 || (g.lod != NONE32 && g.lod >= nLodSig)) return fail(err, "bad signal index entry");
@@ -1337,14 +1729,16 @@ class SegReader {
       expectFirst += nb;
     }
     if (expectFirst != nbl) return fail(err, "INDEX has blocks no signal owns");
-    for (uint32_t i = 0; i < nsig; i++) if (gx[(uint64_t)SIGX * i + 52] == 1) {
-      const SigSum g = sigAt(gx, i), r = sigAt(gx, g.ref); const SigSpec &a = dict_.sigs[i].spec, &bsp = dict_.sigs[g.ref].spec;
+    for (uint32_t i = 0; i < nsig && !ixp_; i++) if (gx[(uint64_t)SIGX * i + 52] == 1) {
+      const SigSum g = sigAt(gx, i), r = sigAt(gx, g.ref);
+      if (pages_) { if (r.codec != 0 || g.n != r.n || g.nNorm != r.nNorm || g.t0 != r.t0 || g.tLast != r.tLast || g.hash != r.hash) return fail(err, "REF signal " + std::to_string(i) + " differs from its target"); continue; }  // (the specs: checkSignal)
+      const SigSpec a = dict_.sigs[i].spec, bsp = dict_.sigs[g.ref].spec;
       if (r.codec != 0 || a.vtype != bsp.vtype || a.bits != bsp.bits || a.fourState != bsp.fourState || a.keyRows != bsp.keyRows || g.n != r.n || g.nNorm != r.nNorm || g.t0 != r.t0 || g.tLast != r.tLast || g.hash != r.hash)
         return fail(err, "REF signal " + std::to_string(i) + " differs from its target");
     }
     uint32_t kind = 0; uint64_t pt = 0;
     for (uint32_t k = 0; k < ndo; k++) { const uint8_t *q = dx + (uint64_t)DENT * k; DoffE d{ld64(q), ld32(q + 8)}; if (d.kind != kind || ld32(q + 12) || d.t < pt) return fail(err, "bad dump-off index"); doff_.push_back(d); kind = 1 - kind; pt = d.t; }
-    footOk_.assign(ns); footBad_.assign(nsig); tailOk_.assign(nsig); gapOk_.assign(nbl); lodOk_.assign(lodSegs_.size()); sigOk_.assign(nsig); gx_ = gx; lodGx_ = gx; bx_ = bx; segNb_ = segNb; nbl_ = nbl; claimBefore_ = std::move(claimBefore); anyBefore_ = std::move(anyBefore); sigsAt_ = std::move(sigsAt);
+    footOk_.assign(ns); footBad_.assign(nsig); tailOk_.assign(nsig); gapOk_.assign(nbl); lodOk_.assign(lodSegs_.size()); sigOk_.assign(nsig); sxOk_.assign(ixp_ ? nsig : 0); ixSeg_ = ix; gx_ = gx; lodGx_ = gx; bx_ = bx; segNb_ = segNb; nbl_ = nbl; claimBefore_ = std::move(claimBefore); anyBefore_ = std::move(anyBefore); sigsAt_ = std::move(sigsAt);
     complete_ = true; metaSeen_ = true; indexSeen_ = true; indexOff_ = io; nextOff_ = n_; nextSeq_ = nseg;
     return true;
   }

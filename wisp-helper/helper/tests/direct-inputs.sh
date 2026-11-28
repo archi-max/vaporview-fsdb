@@ -18,6 +18,9 @@
 #         without a request (stats idleChecks 1), verify passes over every signal and a value after it is verified;
 #         idle:3 with a request every second stays deferred; on a refused file (lazy open), request mode: verify
 #         refuses the file and a later value is refused.
+#   good, pages given back: after verify the dump's mapping holds at most 64 kB resident (smaps), stats checkPageDrops
+#         >= 1, a value read after it equals the one before the check, and stats boundKB (what the memory bounds count:
+#         resident less file-backed) is below rssKB.
 #   refused (files the converter refuses as a whole): the open is refused with code fileRefused; or the open succeeds
 #         (lazy) and verify is refused with fileRefused, and no requested signal of signals 1-8 is a bare null: every
 #         null valueAt entry has its reason in errors[] and every count entry without a count has an error.
@@ -81,6 +84,21 @@ v3=$(fld "$r" 3 verified); v7=$(fld "$r" 7 verified)
 r=$(sv idle:3 "$op" 'sleep 1' '{"id":2,"cmd":"stats"}' 'sleep 1' '{"id":3,"cmd":"stats"}' 'sleep 1' '{"id":4,"cmd":"stats"}' 'sleep 1' '{"id":5,"cmd":"stats"}')
 b=$(fld "$r" 5 check); ic=$(fld "$r" 5 idleChecks)
 [ "$b" = deferred ] && [ "$ic" = 0 ] && ok "check start idle:3: a request every second for 4 s keeps it deferred" || bad "check start idle:3 with requests every second: ${b:-?} idleChecks ${ic:-?}"
+# good, pages given back: after verify the dump's mapping holds (almost) no resident pages (smaps Rss of the mapping at
+# most 64 kB) and stats checkPageDrops >= 1; a value read after it is the same as before the check
+pg() { local f=$1 r rp; coproc PG { exec "$H" 3>&1 1>/dev/null 2>/dev/null; }
+  exec 5>&"${PG[1]}" 6<&"${PG[0]}"; eval "exec ${PG[1]}>&- ${PG[0]}<&-"
+  printf '%s\n' '{"id":1,"cmd":"open","file":"'"$f"'"}' '{"id":2,"cmd":"valueAt","signalIds":[1],"t":0,"prev":false}' '{"id":3,"cmd":"verify"}' '{"id":4,"cmd":"stats"}' >&5
+  while IFS= read -r -t 60 r <&6; do r=${r//$'\0'/}; printf '%s\n' "$r"; [[ "$r" == '{"id":4,'* ]] && break; done
+  rp=$(awk -v D="$(readlink -f "$f")" '/^[0-9a-f]+-[0-9a-f]+ /{p=$6} /^Rss:/{if (p==D) s+=$2} END{print s+0}' /proc/$PG_PID/smaps 2>/dev/null)
+  printf '%s\n' '{"id":5,"cmd":"valueAt","signalIds":[1],"t":0,"prev":false}' >&5
+  while IFS= read -r -t 60 r <&6; do r=${r//$'\0'/}; printf '%s\n' "$r"; [[ "$r" == '{"id":5,'* ]] && break; done
+  echo "mapRssKB $rp"; exec 5>&- 6<&-; wait $PG_PID 2>/dev/null; }
+r=$(pg "$G" 2>/dev/null); kb=$(printf '%s\n' "$r" | grep -ao 'mapRssKB [0-9]*' | cut -d' ' -f2); pd=$(fld "$r" 4 checkPageDrops)
+bk=$(fld "$r" 4 boundKB); rk=$(fld "$r" 4 rssKB)
+v2=$(printf '%s\n' "$r" | grep -a '"id":2[,}]' | grep -ao '"values":\[[^]]*\]'); v5=$(printf '%s\n' "$r" | grep -a '"id":5[,}]' | grep -ao '"values":\[[^]]*\]')
+[ -n "$kb" ] && [ "$kb" -le 64 ] && [ "${pd:-0}" -ge 1 ] && [ -n "$bk" ] && [ -n "$rk" ] && [ "$bk" -lt "$rk" ] && [ -n "$v2" ] && [ "$v2" = "$v5" ] && ok "pages given back: the dump's mapping holds $kb kB after verify (checkPageDrops $pd), the same value after; the bound counts $bk of $rk kB resident" \
+  || bad "pages given back: mapping ${kb:-?} kB after verify, checkPageDrops ${pd:-?}, values ${v2:-?} / ${v5:-?}, boundKB ${bk:-?} rssKB ${rk:-?}"
 for f in "$@"; do
   r=$(sv request '{"id":1,"cmd":"open","file":"'"$f"'"}' '{"id":2,"cmd":"stats"}' '{"id":3,"cmd":"verify"}' '{"id":4,"cmd":"count","signalIds":[1]}')
   o=$(printf '%s\n' "$r" | grep -a '"id":1[,}]'); [[ "$o" != *'"result"'* ]] && continue   # (refused at open: checked below)

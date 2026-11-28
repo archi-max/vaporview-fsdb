@@ -17,7 +17,7 @@ async function until(fn, what, ms = 20000, step = 200) {
   throw new Error(`timeout waiting for ${what}; last=${JSON.stringify(last && last.message ? last.message : last)}`);
 }
 // vscode-port: E2E_FORMAT=fsdb|wcz|vcd (default fsdb). With fsdb/wcz every dump the tests open, x.vcd in this repo,
-// is replaced by its twin <E2E_FIXTURES_FMT_DIR>/<format>/<same relative path>.vcs.<format> or .<format> (made by
+// is replaced by its twin <E2E_FIXTURES_FMT_DIR>/<format>/<same relative path>.sim.<format> or .<format> (made by
 // tools/fmt: a VCS run or vcd2fsdb, then wcz-from-fsdb, each content-checked against the VCD). A missing twin, an unset
 // E2E_FIXTURES_FMT_DIR or a VCD outside the repo (written by the test at run time) is an error: never a silent VCD fallback.
 const fs = require('fs');
@@ -29,11 +29,11 @@ function twinPath(fsPath) {
   const rel = path.relative(root, fsPath);
   if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) { throw new Error(`E2E_FORMAT=${format}: no ${format} twin for a VCD outside the repo (written at test time?): ${fsPath}; no VCD fallback`); }
   if (!fmtDir) { throw new Error(`E2E_FORMAT=${format}: E2E_FIXTURES_FMT_DIR is not set (needed for the twin of ${rel}); no VCD fallback`); }
-  // Prefer the twin from a VCS run of the fixture's own sources ($fsdbDumpvars, as users dump: <rel>.vcs.fsdb, and the WCZ
-  // made from it, <rel>.vcs.wcz); else the one converted from the VCD (vcd2fsdb: <rel>.fsdb, then <rel>.wcz).
+  // Prefer the twin from a VCS run of the fixture's own sources ($fsdbDumpvars, as users dump: <rel>.sim.fsdb, and the WCZ
+  // made from it, <rel>.sim.wcz); else the one converted from the VCD (vcd2fsdb: <rel>.fsdb, then <rel>.wcz).
   const base = path.join(fmtDir, format, rel.replace(/\.vcd$/i, ''));
-  for (const t of [base + '.vcs.' + format, base + '.' + format]) { if (fs.existsSync(t)) { return t; } }
-  throw new Error(`E2E_FORMAT=${format}: twin missing: ${base}.vcs.${format} / .${format} (for ${rel}); no VCD fallback`);
+  for (const t of [base + '.sim.' + format, base + '.' + format]) { if (fs.existsSync(t)) { return t; } }
+  throw new Error(`E2E_FORMAT=${format}: twin missing: ${base}.sim.${format} / .${format} (for ${rel}); no VCD fallback`);
 }
 const twin = (uri) => (uri.scheme === 'file' ? vscode.Uri.file(twinPath(uri.fsPath)) : uri);
 const fixture = (name) => twin(vscode.Uri.file(path.join(root, 'test/e2e/fixtures', name)));

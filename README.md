@@ -2,7 +2,7 @@
 
 # VaporView FSDB
 
-[Install](#quickstart) · [Features](#features) · [Set up tracing](#set-up-tracing) · [Viewer guide](VIEWER.md)
+[Install](#quickstart) · [Features](#features) · [Set up tracing](#set-up-tracing) · [FSDB guide](docs/FSDB.md) · [Viewer guide](VIEWER.md)
 
 VaporView FSDB is a fork of [VaporView](https://github.com/Lramseyer/vaporview) (GPL-3.0) that opens FSDB waveform
 dumps in VS Code; it is not affiliated with or endorsed by upstream VaporView. Its bundled reader, wisp-helper,
@@ -39,6 +39,9 @@ default settings. If a folder's simulation wrote nothing into the design from ou
 `vaporview.wisp.outsideWrites` to `none` for that folder, and the reader computes them. Adding signals without values
 as waveform rows comes in 0.1.1.
 
+The extension runs only in a trusted window: when VS Code opens a folder in Restricted Mode, trust the folder
+(**Manage** in the Restricted Mode banner), or open the dump without a folder.
+
 The extension keeps upstream VaporView's `vaporview.*` ids, so only one of the two can be enabled at a time.
 
 <img src="media/readme/hero.png" width="100%"
@@ -56,6 +59,8 @@ A 10 GB FSDB opens to values in about 14 s: from the open command until three si
 A `.fsdb` or `.wcz` file opens in the waveform editor, decoded by the bundled reader; no vendor software is bundled,
 linked or loaded. Large signals load in windows for the visible range, so a dump with millions of changes per signal
 opens without loading whole. The editor link also needs slang-server, and tracing needs your design.
+[docs/FSDB.md](docs/FSDB.md) covers opening FSDB locally and over Remote-SSH, what a row shows, large files,
+the FSDB settings, and what each "no value" reason means.
 
 ### Debug mode
 

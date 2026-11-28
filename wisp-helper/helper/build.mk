@@ -21,7 +21,7 @@ $(B)/helper/wisp-helper: $(HELPER_SRC) $(HELPER_DIR)/build.sh
 # converter's reader and planner are in convert/fsdb/.
 HELPER_MODE := $(if $(and $(wildcard convert/fsdb/src/sigread.h),$(wildcard convert/fsdb/fplan/fplan.cpp)),on,off)
 check-helper: $(B)/helper/wisp-helper $(B)/wcz-from-vcd
-	bash $(HELPER_DIR)/tests/check.sh $(B)/helper/wisp-helper $(HELPER_MODE) vectors/accept/a01-min.wcz $(B)/wcz-from-vcd
+	CXX="$(CXX)" ZSTD_CFLAGS="$(ZSTD_CFLAGS)" ZSTD_LIBS="$(ZSTD_LIBS)" bash $(HELPER_DIR)/tests/check.sh $(B)/helper/wisp-helper $(HELPER_MODE) vectors/accept/a01-min.wcz $(B)/wcz-from-vcd
 # Checks with FSDB inputs (thread default under taskset, no values from a refused file). They need FSDB files; none ship with
 # the tree, so this target says SKIP unless they are given:
 #   make check-helper-inputs HELPER_TEST_GOOD=<good.fsdb> HELPER_TEST_REFUSED="<refused.fsdb>..."

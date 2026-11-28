@@ -22,7 +22,12 @@ inline std::string stream_header_refusal(const std::vector<uint8_t>& raw, uint64
   static const std::set<unsigned> OK = [] { std::set<unsigned> k{WCZ_FSDB_CODECS}; /*single source: fsdb_values.h*/
     if (const char* d = RUN_PLAN_TEST_ENV("RUN_PLAN_TEST_DROP_CODEC")) k.erase(unsigned(std::atoi(d))); /*TEST-ONLY*/ return k; }();
   if (o >= raw.size()) return "bus offset past block";
-  unsigned k = raw[o]; if (!OK.count(k)) return "unsupported value encoding";
+  unsigned k = raw[o];
+  if (k == ENC_OBJECT) {  // class-object member stream: the inner header follows (ENC_DIRECT or ENC_WORDS only)
+    if (o + 1 >= raw.size()) return "stream header crosses block";
+    k = raw[++o]; if (k != ENC_DIRECT && k != ENC_WORDS) return "unsupported value encoding (object stream, inner encoding " + std::to_string(k) + ")";
+  }
+  if (!OK.count(k)) return "unsupported value encoding";
   if (k == ENC_SCALAR) return bits != 1 ? "scalar VC width" : "";
   if (o + 6 > raw.size()) return "stream header crosses block";
   unsigned fl = raw[o + 1]; uint32_t w = uint32_t(raw[o + 2]) | uint32_t(raw[o + 3]) << 8 | uint32_t(raw[o + 4]) << 16 | uint32_t(raw[o + 5]) << 24;

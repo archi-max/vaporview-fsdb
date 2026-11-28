@@ -48,8 +48,23 @@ struct File {
   // hierarchy: scopes other than array scopes (kind 10) are listed as scopes; array scopes come
   // inline in their parent's readVars (ARRAY_BEGIN / ARRAY_END)
   std::vector<uint32_t> top;
-  std::vector<std::vector<uint32_t>> kids, arrays, vars;
-  std::vector<std::vector<uint32_t>> skipped;  // (per scope, the vars not stored, in declaration order)
+  // per scope: its child scopes (not array scopes), its array scopes and its vars (stored or
+  // not, declaration order), as ranges of the file's chld section when it has a usable one, else as flat lists (one
+  // offset table + one item list each, built in two passes at open)
+  struct Span {
+    const uint32_t *p = nullptr; uint32_t base = 0, n = 0;  // p: a list; else the range [base, base + n)
+    struct It { const uint32_t *p; uint32_t v; uint32_t operator*() const { return p ? *p : v; } It &operator++() { if (p) ++p; else ++v; return *this; }
+                bool operator!=(const It &o) const { return p ? p != o.p : v != o.v; } };
+    It begin() const { return p ? It{p, 0} : It{nullptr, base}; } It end() const { return p ? It{p + n, 0} : It{nullptr, base + n}; }
+    size_t size() const { return n; } bool empty() const { return !n; } uint32_t operator[](size_t i) const { return p ? p[i] : base + (uint32_t)i; }
+  };
+  struct Lists {
+    std::vector<uint32_t> off, list;
+    Span at(size_t s) const { Span x; x.p = list.data() + off[s]; x.n = off[s + 1] - off[s]; return x; }
+  };
+  uint32_t nScopes = 0;
+  const uint8_t *chld = nullptr;  // the file's usable chld entries (16 B per scope), or nullptr: the lists below
+  Lists kids, arrays, vars;
   uint32_t skippedVars = 0;
   // capture gaps from the dump-off entries (the capture writer's gap records): not recorded in from < t < to,
   // or from < t with no on entry (toEnd)
@@ -57,6 +72,10 @@ struct File {
   std::vector<Gap> gaps;
 };
 static File g_f;
+// a scope's child scopes / array scopes / vars (s < g_f.nScopes)
+static File::Span kidsOf(uint32_t s);
+static File::Span arraysOf(uint32_t s);
+static File::Span varsOf(uint32_t s);
 static const wcz::Dict &dictOf() { return g_f.direct ? dsrc::g_dict : g_f.rd.dict(); }
 static uint32_t nSigs() { return g_f.direct ? dsrc::nSignals() : g_f.rd.nSignals(); }
 // a not-stored var's reason text: the file's (or, read directly, the converter's) named reason; else the reason code's
@@ -355,6 +374,13 @@ static const char *scopeType(uint8_t k) {
     case 2: return "function";
     case 3: case 5: return "begin";
     case 4: return "fork";
+    // struct, union, array and class scopes (written by converters that keep the dump's scope kind); 13 (other, for
+    // example a modport) shows as a module, as it did before
+    case 8: return "struct";
+    case 9: return "union";
+    case 10: return "array";
+    case 11: return "class";
+    case 13: return "module";
     default: return "unknown_scope_type";
   }
 }
@@ -370,6 +396,32 @@ static Napi::Object scopeObject(Napi::Env env, uint32_t s) {
 static const uint32_t kScopesPerPage = 1024;
 }  // namespace wczsrc
 #include "wcz_lod.cpp.inc"
+
+namespace wczsrc {
+// chld entry k of scope s (0 first child, 1 count, 2 first var, 3 count)
+static inline uint32_t chldAt(uint32_t s, int k) { return wcz::ld32(g_f.chld + (uint64_t)wcz::CHLD_SZ * s + 4 * k); }
+// the children range [f, f + n): array scopes come last (the section's rule), found by binary search on kind
+static inline uint32_t chldSplit(uint32_t f, uint32_t n) {
+  const wcz::Dict &d = g_f.rd.dict(); uint32_t lo = f, hi = f + n;
+  while (lo < hi) { const uint32_t m = lo + (hi - lo) / 2; if (d.scopes[m].kind == 10) hi = m; else lo = m + 1; }
+  return lo;
+}
+static File::Span kidsOf(uint32_t s) {
+  File::Span x; if (s >= g_f.nScopes) return x;
+  if (!g_f.chld) return g_f.kids.at(s);
+  const uint32_t n = chldAt(s, 1); if (!n) return x; const uint32_t f = chldAt(s, 0); x.base = f; x.n = chldSplit(f, n) - f; return x;
+}
+static File::Span arraysOf(uint32_t s) {
+  File::Span x; if (s >= g_f.nScopes) return x;
+  if (!g_f.chld) return g_f.arrays.at(s);
+  const uint32_t n = chldAt(s, 1); if (!n) return x; const uint32_t f = chldAt(s, 0), m = chldSplit(f, n); x.base = m; x.n = f + n - m; return x;
+}
+static File::Span varsOf(uint32_t s) {
+  File::Span x; if (s >= g_f.nScopes) return x;
+  if (!g_f.chld) return g_f.vars.at(s);
+  x.n = chldAt(s, 3); x.base = x.n ? chldAt(s, 2) : 0; return x;
+}
+}  // namespace wczsrc
 
 // openFile(file, outsideWrites?): maps and opens a complete WCZ1 file (the name is the reader's; any WCZ1 file), or an
 // FSDB file in place; outsideWrites "none" (FSDB only): its computed names get signals (window_compute.cpp.inc).
@@ -413,6 +465,18 @@ static void wczOpen(const Napi::CallbackInfo &info) {
     // default, which the helper's own block reads below follow too)
     { const char *br = getenv("WISP_BLOCK_READAHEAD"); g_f.rd.setBlockReadAhead(br && !strcmp(br, "0") ? 0 : wcz::SegReader::BLOCK_READ_AHEAD); }
     { const char *ff = getenv("WISP_FOOTER_FD"); g_f.rd.setFooterFd(ff && !strcmp(ff, "0") ? -1 : g_f.fd); }  // footers by pread, not through the mapping (WISP_FOOTER_FD=0: the mapping)
+    g_f.rd.setDictInPlace(true);  // VARS and SIGD are read in place, as each entry is used
+    // WISP_META_CHECK: page (the default) checks the hierarchy one 64 KiB page at a time as it is used, in a file with
+    // META page checksums (other files are checked whole); whole checks all of it at open. Any other value refuses the open.
+    { const char *mc = getenv("WISP_META_CHECK");
+      if (mc && *mc && strcmp(mc, "page") && strcmp(mc, "whole")) { bad(std::string("WCZ1: WISP_META_CHECK must be page or whole, not ") + mc); return; }
+      g_f.rd.setMetaPageCheck(!(mc && !strcmp(mc, "whole"))); }
+    // WISP_INDEX_CHECK: page (the default) checks the index one 64 KiB page at a time as each signal is first used, in a
+    // file with index page checksums (other files are checked whole); whole checks all of it at open. Any other value
+    // refuses the open.
+    { const char *ic = getenv("WISP_INDEX_CHECK");
+      if (ic && *ic && strcmp(ic, "page") && strcmp(ic, "whole")) { bad(std::string("WCZ1: WISP_INDEX_CHECK must be page or whole, not ") + ic); return; }
+      g_f.rd.setIndexPageCheck(!(ic && !strcmp(ic, "whole"))); }
     if (!g_f.rd.open(g_f.map, g_f.size, err)) { bad("WCZ1: " + err); return; }
     if (fpDefer && g_f.rd.complete()) {
       const wcz::SegReader *rp = &g_f.rd; g_foot.ranges = -1;
@@ -439,17 +503,28 @@ static void wczOpen(const Napi::CallbackInfo &info) {
   }  // (!direct)
   const wcz::Dict &d = dictOf();
   const uint32_t ns = (uint32_t)d.scopes.size();
-  g_f.kids.assign(ns, {}); g_f.arrays.assign(ns, {}); g_f.vars.assign(ns, {});
-  g_f.skipped.assign(ns, {});
-  for (uint32_t s = 0; s < ns; s++) {
-    const uint32_t p = d.scopes[s].parent;
-    const bool array = d.scopes[s].kind == 10;
-    if (p == wcz::NONE32) { if (!array) g_f.top.push_back(s); }  // (a top array scope has no parent to list it)
-    else (array ? g_f.arrays : g_f.kids)[p].push_back(s);
-  }
-  for (uint32_t v = 0; v < d.vars.size(); v++) {
-    if (d.vars[v].state != wcz::VS_STORED) { g_f.skippedVars++; g_f.skipped[d.vars[v].scope].push_back(v); continue; }  // (kept)
-    g_f.vars[d.vars[v].scope].push_back(v);
+  g_f.nScopes = ns;
+  for (uint32_t s = 0; s < ns; s++) if (d.scopes[s].parent == wcz::NONE32 && d.scopes[s].kind != 10) g_f.top.push_back(s);  // (a top array scope has no parent to list it)
+  const size_t nv = d.vars.size();
+  // with page checks the META's count comes from its msum section, so the open reads no VARS page; the vars of a
+  // META_APPEND (checked whole at open) are counted
+  uint32_t un = 0; uint64_t mv = 0;
+  if (!g_f.direct && g_f.rd.metaUnstored(un, mv)) { g_f.skippedVars = un; for (size_t v = mv; v < nv; v++) if (d.vars[v].state != wcz::VS_STORED) g_f.skippedVars++; }
+  else for (size_t v = 0; v < nv; v++) if (d.vars[v].state != wcz::VS_STORED) g_f.skippedVars++;
+  g_f.chld = g_f.direct ? nullptr : g_f.rd.childRanges();
+  if (!g_f.chld) {
+    // two passes per list: count per scope, then fill in declaration order (the same order as one push_back per item)
+    auto build = [&](File::Lists &L, size_t nItems, auto &&owner) {  // owner(i) -> scope index, or NONE32 = not in this list
+      L.off.assign((size_t)ns + 1, 0);
+      for (size_t i = 0; i < nItems; i++) { const uint32_t o = owner(i); if (o != wcz::NONE32) L.off[o + 1]++; }
+      for (uint32_t s = 0; s < ns; s++) L.off[s + 1] += L.off[s];
+      L.list.resize(L.off[ns]);
+      std::vector<uint32_t> at(L.off.begin(), L.off.end() - 1);
+      for (size_t i = 0; i < nItems; i++) { const uint32_t o = owner(i); if (o != wcz::NONE32) L.list[at[o]++] = (uint32_t)i; }
+    };
+    build(g_f.kids, ns, [&](size_t s) { return d.scopes[s].kind == 10 ? wcz::NONE32 : d.scopes[s].parent; });
+    build(g_f.arrays, ns, [&](size_t s) { return d.scopes[s].kind == 10 ? d.scopes[s].parent : wcz::NONE32; });
+    build(g_f.vars, nv, [&](size_t v) { return d.vars[v].scope; });
   }
   g_f.open = true;
   wczlod::init();
@@ -494,8 +569,8 @@ static Napi::Value wczScopeChildren(const Napi::CallbackInfo &info) {
   r.Set("remainingItems", Napi::Number::New(env, 0));
   if (!wargs::count(env, info, 2) || !wargs::num(env, info[0]) || !wargs::num(env, info[1]) || !g_f.open) return r;
   const uint32_t s = info[0].As<Napi::Number>().Uint32Value(), start = info[1].As<Napi::Number>().Uint32Value();
-  if (s >= g_f.kids.size()) return r;
-  const std::vector<uint32_t> &k = g_f.kids[s];
+  if (s >= g_f.nScopes) return r;
+  const File::Span k = kidsOf(s);
   if (start >= k.size()) return r;
   const uint32_t n = std::min<uint32_t>(kScopesPerPage, (uint32_t)k.size() - start);
   Napi::Array a = Napi::Array::New(env, n);
@@ -512,32 +587,36 @@ static Napi::Value wczScopeChildren(const Napi::CallbackInfo &info) {
 // (an optional 8th argument (after the two placeholders) onSkipped(name, scopePath, netlistId, type, kind, state,
 // width, msb, lsb, reason) also gets the vars that are not stored, each at its declaration-order place among the stored ones, with
 // the file's reason text ("" = none); without it, as before.)
+// true (and a thrown error) once a META page has failed its check
+static bool pageBad(Napi::Env env) {
+  if (wczsrc::g_f.direct) return false;
+  const std::string e = wczsrc::g_f.rd.metaPageError(); if (e.empty()) return false;
+  Napi::Error::New(env, "WCZ1: the file is damaged (" + e + "); run the full check of the file").ThrowAsJavaScriptException(); return true;
+}
 static void wczReadVars(const Napi::CallbackInfo &info) {
   using namespace wczsrc;
   Napi::Env env = info.Env();
   if (!wargs::count(env, info, 5) || !wargs::str(env, info[0]) || !wargs::num(env, info[1]) || !g_f.open) return;
   const std::string path = info[0].As<Napi::String>().Utf8Value();
   const uint32_t s0 = info[1].As<Napi::Number>().Uint32Value();
-  if (s0 >= g_f.vars.size()) return;
+  if (s0 >= g_f.nScopes) return;
   Napi::Function onVar = info[2].As<Napi::Function>(), onBegin = info[3].As<Napi::Function>(), onEnd = info[4].As<Napi::Function>();
   const bool withSkipped = info.Length() > 7 && info[7].IsFunction();
   Napi::Function onSkipped = withSkipped ? info[7].As<Napi::Function>() : Napi::Function();
-  const std::vector<uint32_t> noVars;
   const wcz::Dict &d = dictOf();
   const uint32_t nsc = (uint32_t)d.scopes.size();
   std::function<void(uint32_t, int)> walk = [&](uint32_t s, int depth) {
-    const std::vector<uint32_t> &sv = g_f.vars[s], &kv = withSkipped ? g_f.skipped[s] : noVars;  // (merged by index)
-    for (size_t i = 0, j = 0; i < sv.size() || j < kv.size();) {
-      if (j < kv.size() && (i >= sv.size() || kv[j] < sv[i])) {
-        const wcz::VarE &x = d.vars[kv[j++]];
-        onSkipped.Call({Napi::String::New(env, d.strs[x.name]), Napi::String::New(env, path), Napi::Number::New(env, (double)nsc + kv[j - 1]),
+    for (const uint32_t v : varsOf(s)) {  // (declaration order: stored and not stored as they come)
+      const wcz::VarE &x = d.vars[v];
+      if (pageBad(env)) return;  // a damaged META page: nothing more is listed
+      if (x.state != wcz::VS_STORED) {
+        if (!withSkipped) continue;
+        onSkipped.Call({Napi::String::New(env, d.strs[x.name]), Napi::String::New(env, path), Napi::Number::New(env, (double)nsc + v),
                         Napi::Number::New(env, x.type), Napi::Number::New(env, x.kind), Napi::Number::New(env, x.state), Napi::Number::New(env, x.width()),
-                        Napi::Number::New(env, x.msb), Napi::Number::New(env, x.lsb), Napi::String::New(env, reasonOf(kv[j - 1]))});
+                        Napi::Number::New(env, x.msb), Napi::Number::New(env, x.lsb), Napi::String::New(env, reasonOf(v))});
         if (env.IsExceptionPending()) return;
         continue;
       }
-      const uint32_t v = sv[i++];
-      const wcz::VarE &x = d.vars[v];
       const char *type = x.type == 5 ? "real" : x.type == 6 ? "string" : x.type == 2 ? "integer" : x.kind == 0 ? "wire" : "reg";
       const char *enc = x.type == 5 ? "Real" : x.type == 6 ? "String" : "BitVector";
       onVar.Call({Napi::String::New(env, d.strs[x.name]), Napi::String::New(env, type), Napi::String::New(env, enc), Napi::String::New(env, path),
@@ -546,14 +625,16 @@ static void wczReadVars(const Napi::CallbackInfo &info) {
       if (env.IsExceptionPending()) return;
     }
     if (depth >= 16) return;
-    for (uint32_t a : g_f.arrays[s]) {
+    for (const uint32_t a : arraysOf(s)) {
       onBegin.Call({Napi::String::New(env, d.strs[d.scopes[a].name]), Napi::String::New(env, path), Napi::Number::New(env, a)});
       walk(a, depth + 1);
-      onEnd.Call({Napi::Number::New(env, (double)(g_f.vars[a].size() + g_f.arrays[a].size()))});
+      size_t nStored = 0; for (const uint32_t v : varsOf(a)) nStored += d.vars[v].state == wcz::VS_STORED;
+      onEnd.Call({Napi::Number::New(env, (double)(nStored + arraysOf(a).size()))});
       if (env.IsExceptionPending()) return;
     }
   };
   walk(s0, 0);
+  if (!env.IsExceptionPending()) (void)pageBad(env);
 }
 
 // readVarsCols(scopeOffsetIdx) -> {n, names, sig, width, msb, lsb, type}: the vars readVars would
@@ -567,13 +648,13 @@ static Napi::Value wczReadVarsCols(const Napi::CallbackInfo &info) {
   Napi::Env env = info.Env();
   if (!wargs::count(env, info, 1) || !wargs::num(env, info[0]) || !g_f.open) return env.Null();
   const uint32_t s0 = info[0].As<Napi::Number>().Uint32Value();
-  if (s0 >= g_f.vars.size()) return env.Null();
+  if (s0 >= g_f.nScopes) return env.Null();
   const wcz::Dict &d = dictOf();
   std::vector<uint32_t> vs;
   std::function<void(uint32_t, int)> walk = [&](uint32_t s, int depth) {
-    for (uint32_t v : g_f.vars[s]) vs.push_back(v);
+    for (const uint32_t v : varsOf(s)) if (d.vars[v].state == wcz::VS_STORED) vs.push_back(v);
     if (depth >= 16) return;
-    for (uint32_t a : g_f.arrays[s]) walk(a, depth + 1);
+    for (const uint32_t a : arraysOf(s)) walk(a, depth + 1);
   };
   walk(s0, 0);
   const size_t n = vs.size();
@@ -591,6 +672,7 @@ static Napi::Value wczReadVarsCols(const Napi::CallbackInfo &info) {
     msb[i] = x.msb; lsb[i] = x.lsb;
     type[i] = x.type == 5 ? 5 : x.type == 6 ? 6 : x.type == 2 ? 2 : x.kind == 0 ? 0 : 1;
   }
+  if (pageBad(env)) return env.Null();
   Napi::Object o = Napi::Object::New(env);
   o.Set("n", Napi::Number::New(env, (double)n));
   o.Set("names", Napi::String::New(env, names));
@@ -638,6 +720,13 @@ static Napi::Value wczVerifyStart(const Napi::CallbackInfo &info) {
 }
 // the helper's main registers the function that writes the withdrawal line (same binary, C linkage)
 extern "C" void wisp_set_refuse_hook(dsrc::wisp_refuse_fn f) { dsrc::g_onRefuse = f; }
+// "" while no META page of the open WCZ file has failed its check, else the damage message every later successful reply carries
+// (valid until the next call; called by the core's request loop between requests)
+extern "C" const char *wisp_meta_damage() {
+  static std::string m; m.clear();
+  if (wczsrc::g_f.open && !wczsrc::g_f.direct) { const std::string e = wczsrc::g_f.rd.metaPageError(); if (!e.empty()) m = "the file is damaged (" + e + "); run the full check of the file"; }
+  return m.c_str();
+}
 static Napi::Value wczSourceInfo(const Napi::CallbackInfo &info) {
   using namespace wczsrc;
   Napi::Env env = info.Env();
@@ -661,6 +750,8 @@ static Napi::Value wczSourceInfo(const Napi::CallbackInfo &info) {
       o.Set("openMode", Napi::String::New(env, dsrc::lazyMode() ? "lazy" : "verified")); if (dsrc::lazyMode()) o.Set("refusedMs", Napi::Number::New(env, dsrc::refusedAfterMs()));
       o.Set("checkMs", Napi::Number::New(env, v.ms)); o.Set("checkDone", Napi::Number::New(env, (double)v.done));
       o.Set("checkCpuMs", Napi::Number::New(env, v.cpuMs)); o.Set("checkThreads", Napi::Number::New(env, v.threads));
+      o.Set("checkPageDrops", Napi::Number::New(env, (double)dsrc::g_vpageDrops.load()));
+      o.Set("memoryGiveBacks", Napi::Number::New(env, (double)dsrc::g_giveBacks.load()));  // freed memory returned to the OS (open, check, each computed window)
       o.Set("checkStart", Napi::String::New(env, dsrc::verifyStartName()));  // WISP_VERIFY_START: open, idle or request
       o.Set("portLinks", Napi::Boolean::New(env, dsrc::portLinks())); o.Set("fullScope", Napi::Boolean::New(env, dsrc::fullScope()));  // the open's link options (WISP_PORT_LINKS, WISP_FULL_SCOPE, WISP_FORCE_LOG)
       o.Set("forceLog", Napi::Boolean::New(env, dsrc::forceLog()));
@@ -734,7 +825,7 @@ static Napi::Value wczSourceRelease(const Napi::CallbackInfo &info) {
   if (lru) srcFreed(lru);
 #ifdef WISP_DIRECT
   size_t direct = 0;
-  if (dsrc::g_on && dsrc::g_file) direct = dsrc::g_file->drop_cache();  // (an FSDB read in place: the reader's block cache)
+  if (dsrc::g_on && dsrc::g_file) { direct = dsrc::g_file->drop_cache(); dsrc::g_file->drop_pages(); }  // (an FSDB read in place: the reader's block cache, and the dump's pages)
   if (direct) srcFreed(direct);
   o.Set("directCacheBytes", Napi::Number::New(env, (double)direct));
 #endif

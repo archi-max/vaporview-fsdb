@@ -82,6 +82,13 @@ public:
   // the packed value (class PV, derive_pval.h) of row i, and a new last row from one: the same planes as the text path
   void getP(size_t i, PV &v) const { pvFromPlanes(v, width(i), planes(i)); }
   void pushP(uint64_t t, const PV &v) { const size_t w = v.width(); prepare(w); pvToPlanes(v, d_.p + d_.n); place(t, w); d_.n += nb(w); }
+  // as pushP, but a value equal to the last row's (same width, same planes) at a later time adds no row: the history
+  // then has the same value at every time (an evaluated history is read only as the value at or before a time)
+  void pushChange(uint64_t t, const PV &v) {
+    const size_t w = v.width(); prepare(w); uint8_t *p = d_.p + d_.n; pvToPlanes(v, p);
+    if (n_ && time(n_ - 1) < t && width(n_ - 1) == w && memcmp(planes(n_ - 1), p, nb(w)) == 0) return;
+    place(t, w); d_.n += nb(w);
+  }
   // a new last row of width w from planes in this layout (pb == nullptr: no x/z plane); bits past w in the last byte are cleared
   void pushPlanes(uint64_t t, size_t w, const uint8_t *pa, const uint8_t *pb) { prepare(w); putPlanes(d_.p + d_.n, w, pa, pb); place(t, w); d_.n += nb(w); }
   // replace the last row by one given as planes (as setLast)
@@ -185,6 +192,13 @@ struct FileData {
   std::vector<uint64_t> idOrder; std::unordered_map<uint64_t, std::vector<std::string>> idn; std::unordered_map<uint64_t, int64_t> idw;
   std::map<std::pair<uint64_t, uint64_t>, std::vector<uint64_t>> st_at;
   std::unordered_map<uint64_t, std::vector<const Rec *>> byd;
+  // declared range (left, right) of each ID (the id list's left/right columns; an ID listed with two ranges: not known), and of
+  // each node: the ranges of the IDs the stored tables place on it (t0: a name's node, t1: a stored ID's node). A node with
+  // no such ID, or with IDs that disagree, has no known range (DeclR::ok false).
+  struct DeclR { bool ok = false; int64_t l = 0, r = 0; };
+  std::unordered_map<uint64_t, DeclR> idlr; std::set<uint64_t> idlrBad;
+  std::map<std::pair<uint64_t, uint64_t>, DeclR> nodelr;
+  DeclR declOf(uint64_t x, uint64_t v) const { auto it = nodelr.find({x, v}); return it == nodelr.end() ? DeclR() : it->second; }
 };
 
 inline std::string strip_name(std::string n) {
@@ -205,13 +219,13 @@ inline void load(FileData &F, std::istream &in) {
       std::pair<uint64_t, uint64_t> t{q[2], q[3]};
       if (q[0] == 0) { if (F.hdup.count(q[1]) || !F.h2loc.emplace(q[1], t).second) F.hdup.insert(q[1]); }
       else { std::pair<uint64_t, uint64_t> k{q[0], q[1]}; if (F.xdup.count(k) || !F.ext.emplace(k, t).second) F.xdup.insert(k); } }
-    for (auto v : F.hdup) F.h2loc.erase(v);
-    for (auto &k : F.xdup) F.ext.erase(k);
+    if (!(dblk::tuples_guard_red & 1)) { for (auto v : F.hdup) F.h2loc.erase(v); for (auto &k : F.xdup) F.ext.erase(k); }   // planted guard removal: keep the first
     // the table must agree with the stored tables: every instance a key names has a stored-table entry. One that does not
     // means the table was not read right (for example out of phase): no tuple is read at all (all refused by name).
     std::set<uint64_t> xs; for (auto &t : F.B.t0) xs.insert(t.x); for (auto &t : F.B.t1) xs.insert(t.x);
     for (auto &q : tu) if (q[0] != 0 && !xs.count(q[0])) F.tuplesBad++;
-    if (F.tuplesBad) { F.h2loc.clear(); F.ext.clear(); }
+    if (F.tuplesBad && !(dblk::tuples_guard_red & 2)) { F.h2loc.clear(); F.ext.clear(); }
+    else if (dblk::tuples_guard_red & 2) F.tuplesBad = 0;   // planted guard removal: the table is read as consistent (a key it lacks: "without tuple")
   }
   std::string l;
   while (std::getline(in, l)) {
@@ -220,7 +234,16 @@ inline void load(FileData &F, std::istream &in) {
     if (c.size() < 8) continue;
     uint64_t k = std::stoull(c[1]); if (!F.idn.count(k)) F.idOrder.push_back(k);
     F.idn[k].push_back(c[7]); if (!F.idw.count(k)) F.idw[k] = std::stoll(c[4]);
+    { FileData::DeclR d; d.ok = true; d.l = std::stoll(c[5]); d.r = std::stoll(c[6]); auto e = F.idlr.emplace(k, d);
+      if (!e.second && (e.first->second.l != d.l || e.first->second.r != d.r)) F.idlrBad.insert(k); }
   }
+  for (auto k : F.idlrBad) F.idlr[k].ok = false;
+  { std::set<std::pair<uint64_t, uint64_t>> bad;
+    auto put = [&](const Trip &t) { auto i = F.idlr.find(t.k); std::pair<uint64_t, uint64_t> n{t.x, t.v};
+      if (i == F.idlr.end() || !i->second.ok) { bad.insert(n); return; }
+      auto e = F.nodelr.emplace(n, i->second); if (!e.second && (e.first->second.l != i->second.l || e.first->second.r != i->second.r)) bad.insert(n); };
+    for (auto &t : F.B.t0) put(t); for (auto &t : F.B.t1) put(t);
+    for (auto &n : bad) F.nodelr[n].ok = false; }
   for (auto &t : F.B.t1) F.st_at[{t.x, t.v}].push_back(t.k);
   for (auto &r : F.B.recs) F.byd[r.dst].push_back(&r);
 }
@@ -346,9 +369,11 @@ struct Sem {
   std::map<std::string, int> red;
   int r(const char *k) const { auto it = red.find(k); return it == red.end() ? 0 : it->second; }
   int rop(const std::string &op) const { return r(("RED_" + op).c_str()); }   // the planted error named after an instruction word
+  bool anyRed() const { return !red.empty(); }
 #else                                                         // shipped build: no planted error can be switched on
   static constexpr int r(const char *) { return 0; }
   static constexpr int rop(const std::string &) { return 0; }
+  static constexpr bool anyRed() { return false; }
 #endif
 };
 
@@ -535,7 +560,8 @@ struct Eval {
       const Prog &prog = F.progs[rec.key.id]; for (auto &i : prog.words) words.insert(i.op);
       if (prog.hasOut && prog.msb - prog.lsb + 1 != (int64_t)w) throw Refuse("code block writes only part of its value");
       std::vector<uint8_t> opc = opcodes(prog);   // each word's instruction, decoded once per record (not per value)
-      f = [this, &prog, opc, aw, w](const std::vector<const PV *> &v) { return run_block(prog, opc, v, aw, w); };
+      std::vector<FileData::DeclR> dr; for (auto &m : args) dr.push_back(F.declOf(m.x, m.v));   // operand i = CALL_ARG_VAL i+2
+      f = [this, &prog, opc, aw, w, dr](const std::vector<const PV *> &v) { return run_block(prog, opc, v, aw, w, &dr); };
     } else {
       if (rec.key.id >= F.codes.size()) throw Refuse("op-table node UNPARSED not established");
       const Node *tree = F.codes[rec.key.id].get();
@@ -578,7 +604,7 @@ struct Eval {
         if (kk == 'P' || kk == 'T' || kk == 'Q') { r = pvo::fit(r, w); words.insert("RESIZE"); }
         else throw Refuse("result width " + std::to_string(r.size()) + " vs value width " + std::to_string(w));
       }
-      rc.add(r.size()); out.pushP(t, r);
+      rc.add(r.size()); out.pushChange(t, r);
     });
     words.insert(ctxw.begin(), ctxw.end()); ctxw.clear();
     checkAllow(words);
@@ -668,7 +694,7 @@ struct Eval {
           if (zin && pwCaseEq && !sem.r("RED_ZCASE_OFF")) throw Refuse("z-ops: z input reaching a case equality (not proven)");
           PV pv = ex(*val, zin ? zsub(v, zt, zv) : v, aw).first;
           if (zin && pvo::hasZ(pv) && !sem.r("RED_ZKEEP_OFF")) throw Refuse("z-ops: z reaches the result through a copy-like op (not proven)");
-          prc.add(p.bits.size()); p.h.pushP(t, pv); });
+          prc.add(p.bits.size()); p.h.pushChange(t, pv); });
         else p.h.pushP(0, ex(*val, std::vector<const PV *>(), std::vector<size_t>()).first);
         if (!p.h.empty() && p.h.width(0) != p.bits.size()) throw Refuse("part write value width vs target");
         parts.push_back(std::move(p));
@@ -693,7 +719,7 @@ struct Eval {
           const auto &b = parts[i].bits; const PV &pv = *v[i]; const size_t L = pv.width(), nb = std::min(b.size(), L);
           if (run[i] && L == b.size()) { pvo::setField(acc, (size_t)b.back(), pv); continue; }
           for (size_t q = 0; q < nb; q++) { const size_t j = L - 1 - q; acc.setBit((size_t)b[q], pv.bitA(j), pv.bitB(j)); } }   // text position q of the part -> target bit b[q]
-        out.pushP(t, acc);
+        out.pushChange(t, acc);
       });
       used[n] = words; return out;
     }
@@ -710,7 +736,7 @@ struct Eval {
       merge(hp, [&](uint64_t t, const std::vector<const PV *> &v) {
         for (auto *p : v) if (!p) throw Refuse("driver without a value at a merge time");
         rc.add((size_t)w);
-        out.pushP(t, (sem.r("RESOLVE_RED") || (kind == 0 && sem.r("RED_RESOLVE"))) ? *v[0] : pvo::resolve(v, kind));
+        out.pushChange(t, (sem.r("RESOLVE_RED") || (kind == 0 && sem.r("RED_RESOLVE"))) ? *v[0] : pvo::resolve(v, kind));
       });
       used[n] = words; return out;
     }
@@ -765,8 +791,8 @@ struct Eval {
         char b[8]; snprintf(b, sizeof b, "u%02x", t.v); throw Refuse(std::string("op ") + b + " meaning not established");
       }
       case Node::BIN: {
-        auto a = ex(*t.kids[0], v, aw); auto b = ex(*t.kids[1], v, aw); char nm[8]; snprintf(nm, sizeof nm, "b%02x", t.v);
-        if (a.second != b.second) throw Refuse(std::string(nm) + " on different widths " + std::to_string(a.second) + "/" + std::to_string(b.second));
+        auto a = ex(*t.kids[0], v, aw); auto b = ex(*t.kids[1], v, aw);
+        if (a.second != b.second) { char nm[8]; snprintf(nm, sizeof nm, "b%02x", t.v); throw Refuse(std::string(nm) + " on different widths " + std::to_string(a.second) + "/" + std::to_string(b.second)); }
         if (t.v == 0x83) return {sem.r("RED_b83") ? b_or(a.first, b.first) : b_and(a.first, b.first), a.second};
         if (t.v == 0x84) return {sem.r("RED_b84") ? b_and(a.first, b.first) : b_or(a.first, b.first), a.second};
         if (t.v == 0x85) return {sem.r("RED_b85") ? b_xnor(a.first, b.first) : b_xor(a.first, b.first), a.second};
@@ -846,17 +872,47 @@ struct Eval {
     auto it = M.find(op); return it == M.end() ? (uint8_t)O_NONE : it->second;
   }
   static std::vector<uint8_t> opcodes(const Prog &prog) { std::vector<uint8_t> c; c.reserve(prog.words.size()); for (auto &w : prog.words) c.push_back(opcode(w.op)); return c; }
-  Val run_block(const Prog &prog, const std::vector<const Val *> &v, const std::vector<size_t> &aw, size_t wout) {   // text form (tests)
+  Val run_block(const Prog &prog, const std::vector<const Val *> &v, const std::vector<size_t> &aw, size_t wout, const std::vector<FileData::DeclR> *dr = nullptr) {   // text form (tests)
     std::vector<PV> pv(v.size()); std::vector<const PV *> pp(v.size(), nullptr);
     for (size_t i = 0; i < v.size(); i++) if (v[i]) { if (!pv[i].fromText(*v[i])) Hist::checkText(*v[i]); pp[i] = &pv[i]; }
-    return run_block(prog, opcodes(prog), pp, aw, wout).text();
+    return run_block(prog, opcodes(prog), pp, aw, wout, dr).text();
   }
-  PV run_block(const Prog &prog, const std::vector<uint8_t> &opc, const std::vector<const PV *> &v, const std::vector<size_t> &aw, size_t wout) {
+  // SLICE f (code blocks): the index is the operand's DECLARED index; f gives the declaration's direction (E-8, 11-27: the
+  // same OPT_CONST 0/2/4 in the ascending [0:4] and descending [4:0] fixtures, f 0 in every ascending record and 1 in every
+  // descending one). f 1 (descending): the index is read as an offset from the lsb (unchanged). f 0 (ascending): declared bit j
+  // of [L:R] is offset R - j, so n bits at k are offsets R-k-n+1 .. R-k; this needs the operand's declared range (the
+  // operand pushed by CALL_ARG_VAL, its node's declared IDs), ascending and as wide as the operand. Anything else is refused
+  // by name: no argument or another f, an ascending slice over an expression or over an operand whose range is not known,
+  // over a descending operand or outside [L:R], a descending slice over an ascending operand.
+  // Planted errors (test_derive_slice.sh): f 0 read as f 1 (the 15.16 reading), in both the fused and the word-by-word read.
+  long long sliceLow(long long f, long long k, long long n, long long wa, const FileData::DeclR *d) const {
+    if (f == 1) { if (d && d->ok && d->l < d->r) throw Refuse("SLICE descending over an ascending operand"); return k; }
+    if (f != 0) throw Refuse("SLICE form " + std::to_string(f) + " not established");
+    if (!d) throw Refuse("ascending SLICE over an expression (operand range not known)");
+    if (!d->ok) throw Refuse("ascending SLICE: the operand's declared range is not known");
+    if (d->l > d->r) throw Refuse("ascending SLICE over a descending operand");
+    if (d->r - d->l + 1 != wa) throw Refuse("ascending SLICE: the operand's declared range is not its width");
+    if (k < d->l || n < 1 || k + n - 1 > d->r) throw Refuse("a bit outside the operand width (fill not established)");
+    return d->r - k - n + 1;
+  }
+  PV run_block(const Prog &prog, const std::vector<uint8_t> &opc, const std::vector<const PV *> &v, const std::vector<size_t> &aw, size_t wout, const std::vector<FileData::DeclR> *dr = nullptr) {
     using namespace pvo;
-    (void)aw; (void)wout; long long W = -1; std::vector<PV> st;
-    auto pop = [&]() { if (st.empty()) throw Refuse("code block stack underflow"); PV a = std::move(st.back()); st.pop_back(); return a; };
+    (void)aw; (void)wout; long long W = -1;
+    // operand provenance for SLICE: org = (stack depth, operand index) of values pushed by CALL_ARG_VAL and not touched since;
+    // low = the lowest stack size reached during the last word (every slot at or above it was rewritten)
+    std::vector<std::pair<size_t, long long>> org; size_t low = 0; long long pend = -1;
+    auto declOfArg = [&](long long i) -> const FileData::DeclR * { static const FileData::DeclR none; return dr && i >= 0 && (size_t)i < dr->size() ? &(*dr)[(size_t)i] : &none; };
+    // the value stack: one per thread, reused from step to step (its room stays allocated); a nested call has its own
+    thread_local std::vector<PV> tls; thread_local bool busy = false; std::vector<PV> mine;
+    struct Lease { std::vector<PV> &s; bool *b; ~Lease() { s.clear(); if (b) *b = false; } };
+    const bool reuse = !busy; if (reuse) busy = true;
+    std::vector<PV> &st = reuse ? tls : mine; Lease lease{st, reuse ? &busy : nullptr}; st.clear();
+    auto pop = [&]() { if (st.empty()) throw Refuse("code block stack underflow"); PV a = std::move(st.back()); st.pop_back(); low = std::min(low, st.size()); return a; };
     auto needW = [&]() { if (W < 0) throw Refuse("code block word before WIDTH"); return (size_t)W; };
     for (size_t wi = 0; wi < prog.words.size(); wi++) {
+      low = std::min(low, st.size()); while (!org.empty() && org.back().first >= low) org.pop_back();
+      if (pend >= 0 && !st.empty()) org.push_back({st.size() - 1, pend});
+      pend = -1; low = st.size();
       const Word &ins = prog.words[wi]; const std::string &op = ins.op; const uint8_t oc = opc[wi];
       auto A = [&](size_t i) -> long long { if (i >= ins.a.size()) throw Refuse("code-block word " + op + " arguments"); return ins.a[i]; };
       switch (oc) {
@@ -865,7 +921,21 @@ struct Eval {
         long long i = A(0) - 2 + sem.r("ARGIDX_RED");
         if (i < 0 || i >= (long long)v.size() || !v[i]) throw Refuse("CALL_ARG_VAL index outside the record");
         if (sem.r("ARGSWAP") && v.size() >= 2 && (i == 0 || i == 1)) i = 1 - i;
-        st.push_back(W > 0 ? (sem.r("RED_WIDTH") && W > 1 ? fit(fit(*v[i], (size_t)W - 1), (size_t)W) : fit(*v[i], (size_t)W)) : *v[i]); continue;   // planted WIDTH: one bit short, zero-filled
+        // CALL_ARG_VAL, WIDTH c, OPT_CONST k, WIDTH n, SLICE (n bits at a constant k of an operand): the bits are taken from
+        // the operand itself, without a copy of the whole operand on the stack. The same value and the same refusal as the
+        // five words one by one (k is a known constant there: 0 <= k < 2^c, c <= 62); not with planted errors (test builds)
+        if (W > 0 && !sem.anyRed() && wi + 4 < prog.words.size() && opc[wi + 1] == O_WIDTH && opc[wi + 2] == O_OPT_CONST && opc[wi + 3] == O_WIDTH &&
+            opc[wi + 4] == O_SLICE && !prog.words[wi + 1].a.empty() && !prog.words[wi + 2].a.empty() && !prog.words[wi + 3].a.empty()) {
+          const long long c = prog.words[wi + 1].a[0], k = prog.words[wi + 2].a[0], n = prog.words[wi + 3].a[0];
+          if (c >= 1 && c <= 62 && k >= 0 && k < (1LL << c) && n >= 0) {
+            const PV &x = *v[i]; PV fx; const PV *a = &x; if (x.size() != (size_t)W) { fx = fit(x, (size_t)W); a = &fx; }
+            const Word &sw = prog.words[wi + 4]; if (sw.a.empty()) throw Refuse("code-block word SLICE arguments");
+            const long long lo = sliceLow(sw.a[0], k, n, W, declOfArg(i));
+            if (lo < 0 || lo + n > W) throw Refuse("a bit outside the operand width (fill not established)");
+            PV r; bits(*a, (size_t)lo, (size_t)n, r); st.push_back(std::move(r)); W = n; wi += 4; continue;
+          }
+        }
+        st.push_back(W > 0 ? (sem.r("RED_WIDTH") && W > 1 ? fit(fit(*v[i], (size_t)W - 1), (size_t)W) : fit(*v[i], (size_t)W)) : *v[i]); pend = i; continue;   // planted WIDTH: one bit short, zero-filled
       }
       case O_OPT_CONST: { long long c = A(0) + sem.r("OPT_CONST_OFF") + sem.r("RED_OPT_CONST"); st.push_back(pbits_of(c, needW())); continue; }
       case O_OPT_CONST_4ST: {
@@ -890,9 +960,11 @@ struct Eval {
         if (sem.r("COND_SWAP") || sem.r("RED_MITECONDNOINSTR")) st.push_back(cond(c1, c3, c2)); else st.push_back(cond(c1, c2, c3)); continue;
       }
       case O_SLICE: {
+        const long long f = A(0); const FileData::DeclR *d = nullptr;   // the operand (second from the top) as CALL_ARG_VAL pushed it, if untouched since
+        if (st.size() >= 2) for (auto &o : org) if (o.first == st.size() - 2) d = declOfArg(o.second);
         PV i = pop(), a = pop(); size_t w = needW();
-        if (!known(i)) { st.push_back(pX(w)); continue; }
-        long long k = (long long)uval(i) + sem.r("SLICE_OFF") + sem.r("RED_SLICE"), wa = (long long)a.size();
+        if (!known(i)) { if (f != 0 && f != 1) throw Refuse("SLICE form " + std::to_string(f) + " not established"); st.push_back(pX(w)); continue; }   // an unknown index: x in either direction
+        long long k = sliceLow(f, (long long)uval(i), (long long)w, (long long)a.size(), d) + sem.r("SLICE_OFF") + sem.r("RED_SLICE"), wa = (long long)a.size();
         if ((k < 0 || k + (long long)w > wa) && !sem.r("RED_XFILL")) throw Refuse("a bit outside the operand width (fill not established)");
         PV r; if (k >= 0 && k + (long long)w <= wa) bits(a, (size_t)k, w, r);   // text positions wa-1-(k+w-1) .. wa-1-k = bits k .. k+w-1
         else { r = pX(w); for (long long j = k + (long long)w - 1; j >= k; j--) if (0 <= j && j < wa) r.setBit((size_t)(j - k), a.bitA((size_t)j), a.bitB((size_t)j)); }
@@ -921,7 +993,7 @@ struct Eval {
       }
       case O_CONCATENATE: {
         long long n = A(0); if (n <= 0 || (size_t)n > st.size()) n = (long long)st.size();
-        std::vector<PV> parts(std::make_move_iterator(st.end() - n), std::make_move_iterator(st.end())); st.resize(st.size() - n);
+        std::vector<PV> parts(std::make_move_iterator(st.end() - n), std::make_move_iterator(st.end())); st.resize(st.size() - n); low = std::min(low, st.size());
         if (sem.r("BCAT_LSB_FIRST") || sem.r("RED_CONCATENATE")) std::reverse(parts.begin(), parts.end());
         std::vector<const PV *> pp; for (auto &p : parts) pp.push_back(&p); PV r = concat(pp);
         if ((long long)r.size() != W) throw Refuse("CONCATENATE width " + std::to_string(r.size()) + " vs " + std::to_string(W));
@@ -929,7 +1001,7 @@ struct Eval {
       }
       case O_MULTI_CONCATENATE: {
         long long n = A(0), rep = A(1); if (n <= 0 || (size_t)n > st.size()) n = (long long)st.size();
-        std::vector<const PV *> pp; for (auto it = st.end() - n; it != st.end(); ++it) pp.push_back(&*it); PV onev = concat(pp); st.resize(st.size() - n);
+        std::vector<const PV *> pp; for (auto it = st.end() - n; it != st.end(); ++it) pp.push_back(&*it); PV onev = concat(pp); st.resize(st.size() - n); low = std::min(low, st.size());
         PV r = repeat(onev, rep > 0 ? (size_t)rep : 0); if (sem.r("MCAT_RED") || sem.r("RED_MULTI_CONCATENATE")) r = fit(onev, r.size());
         st.push_back(std::move(r)); continue;
       }
@@ -970,7 +1042,7 @@ struct Eval {
       throw Refuse("code-block word " + op + " not implemented");
     }
     if (st.size() != 1) throw Refuse("code block left " + std::to_string(st.size()) + " stack items");
-    return st[0];
+    return std::move(st[0]);
   }
 };
 

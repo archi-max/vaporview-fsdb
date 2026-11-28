@@ -4,6 +4,7 @@
 // plan bytes, the same refusals and the same rejection reason. Parallel work (CRC, index-block decode, index walks,
 // text formatting) only computes per-item results; all order-dependent decisions are replayed sequentially.
 #include "plan_cap.h"
+#include "decl_side_file.h"
 #include "fplan.h"
 #include "fsdb_codecs.h"
 #include "force_log.h"
@@ -79,24 +80,28 @@ const char* EVENT_SKIP = "event var not carried";
 // (<class>@<n>), and the member rows of every instance of a class carry the same full name, so no full name has one
 // history. Each is declared by name and refused with the reason for its kind (counted together in the summary).
 const char* CLASS_INST = "class object instance (created during the run, named <class>@<n>): not carried";
-const char* CLASS_MEMBER = "class object member (the same name for every instance of the class, no single history): not carried";
+const char* CLASS_MEMBER = "class member: values not checked yet";
 const char* CLASS_HANDLE = "class handle (refers to objects created during the run): not carried";
 const char* CLASS_SKIP = "class object variable (a run-time object or under a class-object root): not carried";
+const char* TRANS_SKIP = "transaction record (under $trans_root): not carried";
 inline bool class_reason(const char* r) { return r == CLASS_SKIP || r == CLASS_INST || r == CLASS_MEMBER || r == CLASS_HANDLE; }
 inline bool class_reason(const std::string& r) { return r == CLASS_SKIP || r == CLASS_INST || r == CLASS_MEMBER || r == CLASS_HANDLE; }
 const int64_t CLASS_FID = -3;  // field_id of class-object records (handles, instances, member rows)
 // Late start: a stream whose first stored record starts after the dump start holds only its own (e.g. forced) segment; the
 // earlier values come from a port link this planner does not decode, so the var is declared without values.
 const char* LATE_SKIP = "stored history starts after the dump start (earlier values via an undecoded port link)";
+const char* STATIC_SKIP = "static class member shared by instances created at different times: not carried";
 const char* NOINDEX = "extended ID has no qualified value index";
 const char* FLAGS_SKIP = "native-ID summary flags not decoded yet (class-object dumps)";
 const char* PKG_SKIP = "package scope: value IDs not linked yet";
 const char* DTYPE_SKIP = "var with an extended datatype not carried";  // + " (<why>)": the datatype kind or the block damage
 const char* ENUM_NOTE = "enum labels not carried";
 const char* ASSERT_SKIP = "assertion not carried (no value kind for assertions)";
+const char* BUILTIN_SKIP = "var of a built-in type not supported yet";  // + " (built-in type <id>)"
 // a name the plan cannot spell (the token check) is refused by name; the names that share its values are refused with it
 static const char* const NAME_PREFIX = "plan: ambiguous/unsupported ";
 const char* NAME_SHARED = "values shared with a refused name (unsupported name spelling)";
+const char* D8_EXTMASK = "variable record with mask bits that are not read (a per-name dump's one-record directory): not carried";
 const char* D8_MULTI = "field-typed variable of an unpacked array or struct type (one value ID for several rows): not carried";
 const char* BIG_PREFIX = "unpacked array or struct over the per-item row bound";
 std::string big_reason(uint64_t n) { return std::string(BIG_PREFIX) + " (" + std::to_string(n) + " elements): not carried"; }
@@ -260,7 +265,7 @@ Bytes dec(const uint8_t* p, uint64_t n, std::initializer_list<unsigned> m, size_
 // a damaged or truncated entry, trailing bytes, several entries: none seen yet) leaves the whole block undecoded with
 // the reason, and every var naming a type in it is refused by name with that reason. Member names and values are
 // checked but not carried (ENUM_NOTE).
-struct DtType { std::string why; uint64_t bits = 0; };  // why empty: a decoded enum
+struct DtType { std::string why; uint64_t bits = 0; std::string name; std::vector<std::pair<std::string, uint64_t>> mem; };  // why empty: a decoded enum; name + members (value: msb first; bits <= 64 only, else mem empty) for the --decl side file
 struct DtTable { std::map<uint64_t, DtType> types; std::string rest; };  // rest: why a type number not in types is refused
 DtTable decode_datatypes(Bytes raw) {
   DtTable t; std::string where;
@@ -289,24 +294,27 @@ DtTable decode_datatypes(Bytes raw) {
     const size_t pos = c.i; const uint8_t kind = raw[pos];
     if (kind != 0x08) { t.rest = "datatype kind " + hx(kind) + " not decoded"; t.types.clear(); return t; }
     try {
-      c.u(1); const uint64_t num = c.u(2); c.text();
+      c.u(1); const uint64_t num = c.u(2); std::string tname = c.text();
       const int64_t left = int64_t(c.u(4)), right = int64_t(c.u(4));
       const uint64_t count = c.u(2), bits = c.u(4), attr = c.u(1);
       if (count == 0) throw ParseError("enum with no members");
       if (bits == 0 || bits != uint64_t((left > right ? left - right : right - left) + 1)) throw ParseError("enum width does not match its bounds");
       if (attr != 2) throw ParseError("enum attribute byte " + hx(attr) + " not decoded");
       if (count * bits > c.n) throw ParseError("truncated declaration");
-      for (uint64_t k = 0; k < count; k++) if (c.text().empty()) throw ParseError("enum member without a name");
-      std::set<std::vector<uint8_t>> vals;
+      std::vector<std::string> mnames;
+      for (uint64_t k = 0; k < count; k++) { mnames.push_back(c.text()); if (mnames.back().empty()) throw ParseError("enum member without a name"); }
+      std::set<std::vector<uint8_t>> vals; std::vector<uint64_t> mvals;
       for (uint64_t k = 0; k < count; k++) {
         if (bits > c.n - c.i) throw ParseError("truncated declaration");
         std::vector<uint8_t> v(raw.begin() + long(c.i), raw.begin() + long(c.i + bits)); c.i += bits;
         if (dup_mut && k + 1 == count && !vals.empty()) v = *vals.begin();  // test-only: the last member takes the first one's value
         for (uint8_t x : v) if (x > 1) throw ParseError("enum member value byte " + hx(x) + " not decoded");
         if (!vals.insert(v).second) throw ParseError("two enum members with one value");
+        uint64_t iv = 0; if (bits <= 64) for (uint8_t x : v) iv = (iv << 1) | x; mvals.push_back(iv);
       }
       if (t.types.count(num)) throw ParseError("type number repeated");
-      t.types[num] = DtType{"", bits};
+      DtType dt{"", bits, tname, {}}; if (bits <= 64) for (uint64_t k = 0; k < count; k++) dt.mem.push_back({mnames[k], mvals[k]});
+      t.types[num] = std::move(dt);
     } catch (const ParseError& e) {
       t.rest = std::string("datatype block damaged at ") + hx(pos) + ": " + e.what(); t.types.clear(); return t;
     }
@@ -315,11 +323,22 @@ DtTable decode_datatypes(Bytes raw) {
   return t;
 }
 
+// ---------------------------------------------------------------- declaration kinds (--decl side file)
+// The DECL_SCOPE / DECL_VAR tables and the side-file body are in decl_side_file.h (shared with tests/test_decl_side.cpp).
+
+// The directory pointer names no tree directory. An empty dump (the writer closed the file with nothing in it but the
+// header and its run records: no byte after the 4-header-section prefix is a directory marker) is refused as that; any
+// other file keeps the general refusal.
+[[noreturn]] void no_tree_directory(const Raw& r, uint64_t o) {
+  const uint64_t s = r.u(0x3c, 1) * 256 * 4;  // the header (read_header checked the 1024-byte variant, so 4 KiB)
+  if (s < r.n && !memchr(r.b + s, 0xf0, size_t(r.n - s))) throw ParseError("empty dump: no signal tree (0 variables)");
+  throw ParseError("no tree directory at the directory pointer (byte " + hx(r.u(o, 1)) + ", the directory marker is 0xf0): the file holds no signal tree this converter can read");
+}
 struct Blk { uint64_t off, size; };
 struct TreeDir { std::vector<Blk> g[3]; };  // scope, var, datatype
 TreeDir tree_directory(const Raw& r, uint64_t h) {
   uint64_t o = r.u(h, 8);
-  if (r.u(o, 1) != 0xf0) throw ParseError("no tree directory at the directory pointer (byte " + hx(r.u(o, 1)) + ", the directory marker is 0xf0): the file holds no signal tree this converter can read");
+  if (r.u(o, 1) != 0xf0) no_tree_directory(r, o);
   unsigned n = r.u(0x100, 1) == 1 ? 8 : 4;
   r.u(o + 1, n); o += 1 + n;
   TreeDir t;
@@ -351,7 +370,7 @@ static void test_dt_table(const Raw& r, const TreeDir& t, size_t k) {  // test-o
 }
 std::vector<TreeDirSeq> tree_dir_seq(const Raw& r, uint64_t h) {
   std::vector<TreeDirSeq> out; uint64_t o = r.u(h, 8);
-  if (r.u(o, 1) != 0xf0) throw ParseError("no tree directory at the directory pointer (byte " + hx(r.u(o, 1)) + ", the directory marker is 0xf0): the file holds no signal tree this converter can read");
+  if (r.u(o, 1) != 0xf0) no_tree_directory(r, o);
   unsigned n = r.u(0x100, 1) == 1 ? 8 : 4;
   while (o < r.n && r.b[o] == 0xf0) {
     if (out.size() >= 100000) throw ParseError("tree-directory sequence limit");
@@ -385,10 +404,12 @@ Bytes join_decode(const Raw& r, const std::vector<Blk>& g) {
 // ---------------------------------------------------------------- field types
 struct Field {
   int64_t bits = 0, left = 0, right = 0; uint64_t base = 0;
-  bool string = false, unpacked = false; int tag = -1; int nonbit = 0;  // nonbit: 1 real, 2 event (one row, no bit width)
+  bool string = false, unpacked = false; int tag = -1; int nonbit = 0;  // nonbit: 1 real, 2 event (one row, no bit width), 4 unknown built-in base
+  int64_t builtin_unknown = -1;  // a built-in base ID (below 256) this converter has no type for: the field and every type built on it
   std::vector<std::pair<int64_t, int64_t>> dims;
   std::vector<std::string> members;  // class types (tag 0x19): member names, for naming refused class-object rows; unpacked struct (0x12): member names
-  std::vector<uint64_t> mfids;       // unpacked struct (tag 0x12): member field IDs, in declaration order
+  std::vector<uint64_t> mfids;       // unpacked struct (tag 0x12) and class types (tag 0x19): member field IDs, in declaration order
+  std::vector<std::string> elabels, evals;  // enum (tag 1): literal names and value bytes (one byte per bit), in declaration order (--decl)
 };
 using FieldMap = std::unordered_map<uint64_t, Field>;
 struct FieldRow { uint64_t fid; uint8_t f0, f1; std::string name; };
@@ -437,10 +458,17 @@ void parse_fields(const Bytes& raw, FieldMap& fields, DefMap& fdefs) {
   // builtin 16 = real, 20 = event (SystemVerilog interface members in UVM benches): declared, values not carried yet
   { Field f; f.base = 16; f.nonbit = 1; fields[16] = f; }
   { Field f; f.base = 20; f.nonbit = 2; fields[20] = f; }
+  if (const char* e = FPLAN_TEST_ENV("FPLAN_TEST_BUILTIN_DROP")) fields.erase(uint64_t(strtoull(e, nullptr, 10)));  // TEST-ONLY: one built-in read as unknown, to reach the per-name path
+  // a base ID below 256 with no built-in here (the IDs a file defines start at 256): a type of values this converter does not
+  // decode. A variable of it, or of a type built on it, is a per-name refusal (nonbit 4) and the rest of the file converts.
+  for (uint64_t b = 0; b < 256; b++) if (!fields.count(b)) { Field u; u.nonbit = 4; u.base = b; u.builtin_unknown = int64_t(b); fields[b] = u; }
   if (raw.empty()) return;
   Cursor c(raw); bool ended = false;
   auto sized = [&](unsigned code) -> uint64_t { if (code > 2) throw ParseError("unsupported field size code"); static const unsigned W[3] = {1, 2, 4}; return c.u(W[code]); };
-  auto resolved = [&](uint64_t fid) -> const Field& { auto it = fields.find(fid); if (it == fields.end()) throw ParseError("unknown base field " + u2s(fid)); return it->second; };
+  // an undefined ID of 256 or more (a defined field referenced before its record, or damage) refuses the file
+  auto resolved = [&](uint64_t fid) -> const Field& { auto it = fields.find(fid); if (it == fields.end()) throw ParseError("unknown base field " + u2s(fid));
+    if (it->second.builtin_unknown >= 0 && FPLAN_TEST_ENV("FPLAN_TEST_BUILTIN_UNKNOWN_FILE")) throw ParseError("unknown base field " + u2s(fid));  // TEST-ONLY mutant: the old whole-file refusal
+    return it->second; };
   while (c.i < c.n) {
     size_t start = c.i; uint64_t tag = c.u(1);
     if (tag == 0x80) { if (c.i < c.n) continue; ended = true; break; }  // 0x80 ends one field section; package benches carry several
@@ -454,14 +482,14 @@ void parse_fields(const Bytes& raw, FieldMap& fields, DefMap& fdefs) {
     uint64_t mask = c.u(1);
     if (mask & 0x80) throw ParseError("extended field metadata unsupported");
     uint64_t fid = c.u(mask & 0x40 ? 4 : 2);
-    if (fields.count(fid)) throw ParseError("duplicate field id");
+    { auto ex = fields.find(fid); if (ex != fields.end() && !(ex->second.builtin_unknown >= 0 && ex->second.base == fid)) throw ParseError("duplicate field id"); }  // (a stand-in below 256 may be defined, as before)
     if (tag == 0x19) {
       // Class type (class-object dumps): the struct record grammar (member count, a size word, member field IDs in groups
       // of 8, member names), but members may name class handles or records that follow, so nothing is resolved. Every variable
       // of a class type is a per-name refusal (CLASS_SKIP); the rest of the file converts.
       uint64_t n = sized((mask >> 4) & 3); sized(mask & 3); uint64_t gm = 0;
-      for (uint64_t i = 0; i < n; i++) { if (i % 8 == 0) gm = c.u(1); c.u((gm & (1u << (i % 8))) ? 4 : 1); }
       Field f; f.bits = 0; f.nonbit = 3; f.tag = 0x19;
+      for (uint64_t i = 0; i < n; i++) { if (i % 8 == 0) gm = c.u(1); f.mfids.push_back(c.u((gm & (1u << (i % 8))) ? 4 : 1)); }
       for (uint64_t i = 0; i < n; i++) f.members.push_back(c.text());
       fields[fid] = f;
       continue;
@@ -498,10 +526,15 @@ void parse_fields(const Bytes& raw, FieldMap& fields, DefMap& fdefs) {
       uint64_t base = sized((mask >> 4) & 3); Field bf = resolved(base);
       uint64_t n = sized((mask >> 2) & 3);
       if (tag == 1) {
-        for (uint64_t i = 0; i < n; i++) c.text();
+        std::vector<std::string> labels; for (uint64_t i = 0; i < n; i++) labels.push_back(c.text());
+        if (bf.builtin_unknown >= 0) throw ParseError("unknown base field " + u2s(base));  // an enum on it: the width of its value bytes is not known
         uint64_t skip = (bf.bits > 0 && n > 0 && uint64_t(bf.bits) > ~uint64_t(0) / n) ? ~uint64_t(0) : n * uint64_t(std::max<int64_t>(bf.bits, 0));
-        c.u(skip);
-        Field f = bf; f.base = base; f.tag = 1; fields[fid] = f;
+        Field f = bf; f.base = base; f.tag = 1;
+        if (bf.bits > 0 && bf.bits <= 64 && n <= 65536 && skip <= c.n - c.i) {  // the literal values, kept for the --decl side file (one byte per bit)
+          for (uint64_t i = 0; i < n; i++) { f.evals.emplace_back(reinterpret_cast<const char*>(c.b + c.i), size_t(bf.bits)); c.i += size_t(bf.bits); }
+          f.elabels = std::move(labels);
+        } else c.u(skip);
+        fields[fid] = f;
       } else {
         Field f; int64_t bits = bf.bits;
         for (uint64_t i = 0; i < n; i++) {
@@ -512,6 +545,7 @@ void parse_fields(const Bytes& raw, FieldMap& fields, DefMap& fdefs) {
         }
         if (n == 1 && bf.bits == 1) { f.left = f.dims[0].first; f.right = f.dims[0].second; } else { f.left = bits - 1; f.right = 0; }
         f.bits = bits; f.base = base; f.unpacked = tag == 0x10; f.tag = int(tag);
+        if (bf.builtin_unknown >= 0) { f.bits = 0; f.nonbit = 4; f.builtin_unknown = bf.builtin_unknown; f.left = f.right = 0; }  // (no width to give)
         if (tag == 2) { f.bits = 0; f.nonbit = 3; }  // class-property vector type (0x0f grammar): refused with the class reason
         fields[fid] = f;
       }
@@ -589,7 +623,7 @@ FRow frow_at(const FieldMap& F, std::string name, uint64_t fid, uint8_t f0, uint
 }
 
 // ---------------------------------------------------------------- declarations
-struct Sig { uint64_t id; int64_t bits, left, right, field_id; uint32_t scope; std::string name; bool pkg = false; uint32_t dir = 0; int32_t dtype = -1; const char* why = nullptr; uint8_t ctag = 0; uint64_t big = 0; };  // dtype: -1 none, 0 a decoded enum (carried as a plain vector), -2 an undecoded datatype on a struct member (carried as a plain vector, as before), n > 0 refused (Decl::dtype_why[n - 1]), -3 a reference never resolved (refused)  // why: the reason of a pkg-style (id 0) refusal  // dir: tree directory that declares it (0 = the first)  // pkg: package-scope row, declared with no values
+struct Sig { uint64_t id; int64_t bits, left, right, field_id; uint32_t scope; std::string name; bool pkg = false; uint32_t dir = 0; int32_t dtype = -1; const char* why = nullptr; uint8_t ctag = 0; uint64_t big = 0; int32_t en = -1; uint8_t vtag = 0, va0 = 0xff, va1 = 0xff; int64_t vfid = -1; };  // vtag/va0/va1/vfid: the record tag, its two attribute bytes and its field ID as read (--decl-codes listing only)  // en: Decl::enums index of a decoded enum (dtype 0), else -1  // dtype: -1 none, 0 a decoded enum (carried as a plain vector), -2 an undecoded datatype on a struct member (carried as a plain vector, as before), n > 0 refused (Decl::dtype_why[n - 1]), -3 a reference never resolved (refused)  // why: the reason of a pkg-style (id 0) refusal  // dir: tree directory that declares it (0 = the first)  // pkg: package-scope row, declared with no values
 struct ScopeTab {  // interned scope names (one id per full name) + recovered components (first record) + ambiguity
   // Names are interned by (parent name id, component) in scopeintern::Tab; a full name is built on demand (full()).
   // Two records whose components differ only in where a '.' splits them ("a.b" + "c" vs "a" + "b.c") name the same
@@ -599,6 +633,9 @@ struct ScopeTab {  // interned scope names (one id per full name) + recovered co
   scopeintern::Tab tab; std::unordered_map<std::string, uint32_t> dotfull; std::vector<uint8_t> dotted;
   std::vector<uint32_t> first; std::vector<uint8_t> ambiguous;
   std::vector<uint8_t> croot;  // per name id: under a class-object root ("$object_root" / "$trans_root"), set when interned
+  std::vector<int32_t> code;   // per name id: the scope record's source code (scope tag, or 0x1000 | field-def kind), -1 none, -2 records disagree (--decl side file)
+  std::unordered_map<uint32_t, std::vector<int32_t>> mixed;  // per name id whose records disagree: every code seen (--decl-codes listing)
+  void set_code(uint32_t rec, int32_t c) { const uint32_t id = rnid[rec]; if (code.size() <= id) code.resize(size_t(id) + 1, -1); if (code[id] == -1) code[id] = c; else if (code[id] != c) { auto& m = mixed[id]; if (m.empty() && code[id] >= 0) m.push_back(code[id]); if (std::find(m.begin(), m.end(), c) == m.end()) m.push_back(c); code[id] = -2; } }
   size_t size() const { return first.size(); }
   static bool class_root_comp(std::string_view c) {
     for (std::string_view r : {std::string_view("$object_root"), std::string_view("$trans_root")})
@@ -671,6 +708,8 @@ struct Decl {
   std::unordered_map<uint32_t, std::vector<uint64_t>> plain_copies;
   uint64_t not_listed = 0;  // identity-extended records with the not-listed bit (named "hidden" in the dumps seen): skipped, counted  // list-file dumps: kept signal index -> IDs of its earlier same-name copies
   std::unordered_set<uint64_t> class_fids;  // field IDs of class types (tags 0x19 / 0 / 2): their variables are per-name refusals
+  std::string trans_why;  // the transaction directory is there but was not read: why (its records are then not declared)
+  std::unordered_map<uint64_t, uint64_t> builtin_unknown_fids;  // field ID -> the unknown built-in base it is built on (per-name refusals)
   uint64_t n_tree = 0;  // ordinary tree variables declared (not package rows, not class-object records)
   std::unordered_map<uint64_t, uint64_t> plain;  // plain_aliases
   bool empty_dir = false;  // a later tree directory with no scope, variable or datatype block
@@ -679,6 +718,14 @@ struct Decl {
   struct SkippedDir { size_t k; std::string why; uint64_t lo, hi; };
   std::vector<SkippedDir> skipped_dirs;
   std::vector<std::string> dtype_why;  // refusal reasons of vars that name an extended datatype (Sig::dtype)
+  std::vector<DtType> enums; std::map<std::pair<uint64_t, uint64_t>, int32_t> enum_of;  // decoded enums by (directory, type number), for the --decl side file
+  std::unordered_map<uint64_t, int> ftag;  // field ID -> field-def tag (0x11 packed struct, 0x13 packed union, ...), for the --decl side file
+  std::unordered_map<uint64_t, int64_t> fbase;  // field ID -> its built-in base ID through packed / unpacked arrays and enums (-1: a struct, union or class), for --decl
+  std::unordered_map<uint64_t, bool> fvia_enum;  // field ID -> an enum lies on the way to its base (the type is the enum, not the base)
+  std::unordered_map<uint64_t, uint64_t> fenum; // field ID -> the enum field ID it is (tag 1), for --decl
+  std::unordered_map<uint64_t, std::pair<std::vector<std::string>, std::vector<std::string>>> fenum_tab;  // enum field ID -> (literal names, value bytes)
+  int32_t enum_ix(uint64_t dir, uint64_t num, const DtType& t) { auto k = std::make_pair(dir, num); auto it = enum_of.find(k); if (it != enum_of.end()) return it->second; enums.push_back(t); return enum_of[k] = int32_t(enums.size() - 1); }
+  std::unordered_map<uint32_t, uint64_t> class_inst;  // scope name id of a class member -> the value ID of its instance (0xda)
 };
 
 // a declaration's full name: its scope's full name + "." + its name (built on demand; Sig stores no full name)
@@ -686,6 +733,8 @@ std::string sig_full(const Decl& d, const Sig& s) { std::string f = d.scopes.ful
 // the old "$object_root." / "$trans_root." prefix test on the full name, without building it: the root component is
 // the root name exactly, or starts with the root name and a '.'
 bool under_class_root(const Decl& d, const Sig& s) { return d.scopes.croot[s.scope] != 0; }
+// a class member carried with values (marked in classify: member row, a width, field id cleared)
+inline bool class_value(const Sig& s) { return s.ctag == 0xd9 && s.field_id == -1; }
 
 // declaration-walk threads: FPLAN_WALK_THREADS (DIAGNOSTIC override, 1..64), else the usable CPUs (at most 16)
 int walk_threads() {
@@ -754,8 +803,11 @@ bool scope_links_plain(const Raw& r, const TreeDir& g, ScopeTab& tab, std::unord
     }
     // list-file dumps: tag 3 = named block ("unnamed$$_0"), 7 = generate block ("g_cl[0]"), 0x1f = interface instance (as
     // the extended stream reads it), 0x20 = modport inside an interface instance; all in the module grammar (two names,
-    // empty third, flags). Any other tag stays refused.
-    if (tag != 0 && tag != 3 && tag != 7 && tag != 0x1f && tag != 0x20) throw ParseError("unsupported scope tag " + hx(tag) + " at " + hx(pos));
+    // empty third, flags). Tag 1 = task scope, 2 = function scope (dumps converted from a VCD that has `$scope task` /
+    // `$scope function`): the module grammar too, as the extended stream reads them; a task with no variables has no link.
+    // Any other tag stays refused. TEST-ONLY red (FPLAN_TEST_TASKSCOPE_BLOCK=1): tags 1 / 2 are refused here as well.
+    const bool taskfn = (tag == 1 || tag == 2) && !FPLAN_TEST_ENV("FPLAN_TEST_TASKSCOPE_BLOCK");
+    if (tag != 0 && tag != 3 && tag != 7 && tag != 0x1f && tag != 0x20 && !taskfn) throw ParseError("unsupported scope tag " + hx(tag) + " at " + hx(pos));
     if (tag) list_tags = true;
     std::string name = c.text(); c.text();
     if (!c.text_empty()) throw ParseError("scope third string unsupported");
@@ -767,7 +819,7 @@ bool scope_links_plain(const Raw& r, const TreeDir& g, ScopeTab& tab, std::unord
     if ((m & 0x10) && !(m & 3)) throw ParseError("array-group scope flag without a variable link");
     bool has = G.link(m, off);
     if ((m & 4) && !(m & 8)) G.prev();
-    uint32_t rec = tab.add(stack.empty() ? -1 : stack.back(), std::move(name));
+    uint32_t rec = tab.add(stack.empty() ? -1 : stack.back(), std::move(name)); tab.set_code(rec, int32_t(tag));
     stack.push_back(int32_t(rec));
     if (has) {
       auto it = links.find(off);
@@ -784,13 +836,34 @@ std::string compact_tag_hex(uint64_t tag) { char b[8]; snprintf(b, sizeof b, "0x
 
 bool project_plain_ids(const Raw& r, const Header& h, Decl& d);
 void native_vars_plain(const Raw& r, const Header& h, const FieldMap& f, Decl& d) {
-  if (tree_dir_seq(r, h.section).size() > 1) throw ParseError("several tree directories without field definitions not supported");
+  // per-name dumps (one dump request per name) write a sequence of tree directories, each holding one name's scope chain
+  // and its variable record. Every directory is read with the single-directory grammar below, under the sequence rules of
+  // the extended path (native_vars_ext): a later directory's variable block has no leading 0xbf; scope links address
+  // (variable-block ordinal << 16) + offset, the ordinal counting every earlier variable block; a later directory names its
+  // first value ID explicitly; a low value ID is used only in or after the directory that introduces it (running sum of the
+  // directory words), so a name on an ID an earlier directory introduced is an alias of it. Struct and array-group records
+  // are not read in such a sequence (the whole file stays refused, with that reason).
+  // TEST-ONLY red mutants (FPLAN_TEST_PERNAME): "first" = directory 0 only; "nobase" = later links read without the ordinal base
+  std::vector<TreeDirSeq> seq = tree_dir_seq(r, h.section);
+  const char* pm = FPLAN_TEST_ENV("FPLAN_TEST_PERNAME");
+  const int pername_mut = !pm ? 0 : !strcmp(pm, "first") ? 1 : !strcmp(pm, "nobase") ? 2 : 0;
+  if (pername_mut == 1) seq.resize(1);
+  const bool multi = seq.size() > 1;
   std::unordered_map<uint64_t, uint32_t> links; std::unordered_map<uint64_t, bool> group_link;
-  TreeDir g = tree_directory(r, h.section);
-  const bool list_tags = scope_links_plain(r, g, d.scopes, links, group_link);
-  Bytes raw = join_decode(r, g.g[1]);
-  Cursor c(raw); static const uint8_t bf = 0xbf; c.expect(&bf, 1);
-  std::unordered_set<uint64_t> used; int64_t scope = -1; uint64_t last = 0;
+  bool list_tags = false;
+  std::vector<Bytes> vraw(seq.size()); std::vector<uint64_t> vbase(seq.size()); uint64_t vblocks = 0;
+  for (size_t kd = 0; kd < seq.size(); kd++) {
+    const TreeDir& g = seq[kd].g;
+    if (multi && kd > 0 && g.g[1].size() != 1) throw ParseError("per-name tree directory " + u2s(kd) + " has " + u2s(g.g[1].size()) + " variable blocks (one is read)");
+    if (scope_links_plain(r, g, d.scopes, links, group_link)) list_tags = true;
+    vraw[kd] = join_decode(r, g.g[1]);
+    if (multi && kd == 0)
+      for (size_t b = 0; b + 1 < g.g[1].size(); b++)
+        if (dec(r.b + g.g[1][b].off, g.g[1][b].size, {1, 1}).size() != 65536) throw ParseError("per-name tree directory 0: variable block not 64 KiB");
+    vbase[kd] = pername_mut == 2 ? 0 : vblocks << 16; vblocks += g.g[1].size();
+  }
+  static const uint8_t bf = 0xbf;
+  std::unordered_set<uint64_t> used; int64_t scope = -1; uint64_t last = 0; bool fresh = false; uint64_t intro = 0;
   static const unsigned W3[3] = {1, 2, 4};
   // array groups (list-file dumps): 0xda name+type, then one 0xd9 row per element (the 0xd5 row grammar), closed by 0xdb.
   // Each listed element re-declares its whole array; repeats must match exactly and are declared once.
@@ -818,7 +891,7 @@ void native_vars_plain(const Raw& r, const Header& h, const FieldMap& f, Decl& d
   // projection run, so a dump without them takes 15.1's path (duplicates go to the plan3 duplicate check)
   // The range suffix ("[l:r]" on a vector name whose text lacks it) is part of the same set: 15.1 named plain vectors by their
   // text alone, and dumps from our own writer keep that naming. A block / generate / interface / modport scope counts too.
-  std::vector<std::pair<size_t, uint64_t>> plain_dt;  // (signal index, type number) of struct members that name a datatype
+  std::vector<std::pair<size_t, uint64_t>> plain_dt;  // (signal index, type number) of variables that name a datatype, one directory at a time
   bool list_records = list_tags; std::vector<size_t> unsuffixed;  // ordinary records whose name may take the range suffix
   // struct records (list-file dumps): 0xc9 <u32 element count> <name> opens an unpacked array (its elements are structs or
   // ordinary records named with their index, e.g. "cpuregs[0][31:0]"), closed by 0xc1 after exactly that many elements; 0xc7 0x0b <u32 member count> <name> opens one struct (an element, or a struct member),
@@ -826,8 +899,12 @@ void native_vars_plain(const Raw& r, const Header& h, const FieldMap& f, Decl& d
   struct SFrame { bool arr; uint64_t want, got; std::string prefix; };
   std::vector<SFrame> st;
   auto member = [&]() { if (!st.empty()) st.back().got++; };
+  for (size_t kd = 0; kd < seq.size(); kd++) {
+  Bytes& raw = vraw[kd]; Cursor c(raw); const TreeDir& g = seq[kd].g;  // g: the datatype group, for struct members below
+  if (kd == 0) c.expect(&bf, 1); else { scope = -1; fresh = true; }
+  const size_t sig0 = d.sig.size();
   while (c.i < c.n) {
-    size_t offset = c.i; uint64_t tag = c.u(1);
+    const uint64_t offset = vbase[kd] + c.i; uint64_t tag = c.u(1);
     auto it = links.find(offset);
     if (it != links.end() || (!st.empty() && shot(13))) {
       if (!st.empty()) throw ParseError("scope link inside a struct record");
@@ -837,6 +914,7 @@ void native_vars_plain(const Raw& r, const Header& h, const FieldMap& f, Decl& d
     }
     if (tag == 0xff) { if (!st.empty()) throw ParseError("struct record not closed"); continue; }
     if (scope < 0) throw ParseError("variable before scope link");
+    if (multi && (tag == 0xda || tag == 0xc9 || tag == 0xc7)) throw ParseError("per-name tree directories with struct or array-group records not read");
     if (tag == 0xc7) {
       uint64_t kind = c.u(1); if (shot(11)) kind = 0x0c;
       if (kind != 0x0b) throw ParseError("struct record kind unsupported");
@@ -881,7 +959,7 @@ void native_vars_plain(const Raw& r, const Header& h, const FieldMap& f, Decl& d
         c.u(1); uint64_t rm = c.u(1);
         if (rm & 15) throw ParseError("array group row identity " + hx(rm));
         unsigned mode = (rm >> 4) & 3;
-        if (mode == 3) last += 1; else last = c.u(WG[mode]);
+        if (mode == 3) { if (fresh) throw ParseError("per-name tree directory " + u2s(kd) + ": first value ID not explicit"); last += 1; } else last = c.u(WG[mode]); fresh = false;
         unsigned rmode = (rm >> 6) & 3;
         if (rmode == 3) row += 1; else row = int64_t(c.u(W3[rmode]));
         if (row < 0 || uint64_t(row) >= total || seen[size_t(row)]) throw ParseError("array group row outside its type or repeated");
@@ -905,17 +983,24 @@ void native_vars_plain(const Raw& r, const Header& h, const FieldMap& f, Decl& d
       if (c.u(1) != 0xdb) throw ParseError("array group not closed");
       continue;
     }
-    if (tag == 0x04 || tag == 0x0f) {
+    // tags 0x01 / 0x02 (dumps converted from VCD: integer / parameter variables) use the 0x0f record: name, mask, bounds, ID
+    // TEST-ONLY red (FPLAN_TEST_VARTAG_BLOCK=1): the 15.11 refusals of tags 0x01 / 0x02 and of a tag-0x04 bound
+    if (FPLAN_TEST_ENV("FPLAN_TEST_VARTAG_BLOCK") && (tag == 0x01 || tag == 0x02)) throw ParseError("only field-typed var 0xd8 qualified, got " + hx(tag));
+    if (tag == 0x04 || tag == 0x0f || tag == 0x01 || tag == 0x02) {
       s.name = c.text(); uint64_t m = c.u(1); unsigned lw = m & 3, rw = (m >> 2) & 3;
-      // bit 7 alone, only on struct members: a 2-byte type reference after the ID (enum-typed members); no value meaning
-      const bool typed = (m & 0xc0) == 0x80 && !st.empty(); if (typed) m &= 0x3f;
-      if ((m & 0xc0) || (tag == 0x04 && (lw > 1 || rw)) || lw == 3 || rw == 3) throw ParseError("compact var " + compact_tag_hex(tag) + ": unqualified mask");
+      // bit 7 alone: a 2-byte type reference after the ID (an enum-typed variable, a struct member or not); no value meaning.
+      // TEST-ONLY red (FPLAN_TEST_ENUMVAR=struct): 15.13's rule, bit 7 read on struct members only
+      const bool typed = (m & 0xc0) == 0x80 && (!st.empty() || !(FPLAN_TEST_ENV("FPLAN_TEST_ENUMVAR") && !strcmp(FPLAN_TEST_ENV("FPLAN_TEST_ENUMVAR"), "struct"))); if (typed) m &= 0x3f;
+      // tag 0x04: a right bound or a 2-byte left bound only with an ID that is not implicit (mode 1 / 2); with ID mode 3 the
+      // identity-extension reading below applies and such a record stays refused
+      const bool bound_ok = tag != 0x04 || !(lw > 1 || rw) || ((((m >> 4) & 3) == 1 || ((m >> 4) & 3) == 2) && !FPLAN_TEST_ENV("FPLAN_TEST_VARTAG_BLOCK"));
+      if ((m & 0xc0) || !bound_ok || lw == 3 || rw == 3) throw ParseError("compact var " + compact_tag_hex(tag) + ": unqualified mask");
       // identity extension (tag 0x04, ID mode bits 0x30). In 15.1 mode 3 means "the next ID" and the bound byte (if any)
       // follows; the extended grammar instead puts one extension byte first. The two readings are told apart by the next byte
       // and the form, keeping every 15.1 reading of an ordinary record:
-      //  - next byte 0x14 / 0x24 (not listed: 2- / 4-byte ID, declared nowhere), no bound byte: the extension (15.1 refused
-      //    such a dump: the byte was read as a tag). With a bound byte it is also a [20:0] / [36:0] vector with the next ID
-      //    in 15.1's reading: refused as ambiguous.
+      //  - next byte 0x14 / 0x24 (not listed: 2- / 4-byte ID, declared nowhere): the extension, with or without a bound
+      //    byte; the bound byte (if any) follows it. 15.1 refused such a dump without a bound byte (the byte was read as a
+      //    tag) and read one with a bound byte as a [20:0] / [36:0] vector with the next ID.
       //  - next byte 0x11 / 0x21 (explicit 2- / 4-byte ID, listed) INSIDE a struct record or unpacked array: the extension
       //    (15.1 refused struct records, so no 15.1 reading exists there; the identity check of the struct list-file pair holds
       //    with it). Outside them it is a bound / the next ID as in 15.1.
@@ -934,29 +1019,40 @@ void native_vars_plain(const Raw& r, const Header& h, const FieldMap& f, Decl& d
         const uint8_t nb = c.b[c.i];
         const bool open = !st.empty() && !((nb == 0x11 || nb == 0x21) && shot(19));
         if (nb == 0x14 || nb == 0x24) {
-          if (lw || rw) throw ParseError("compact var 0x04: ambiguous identity byte " + hx(nb) + " on a record with a bound (an identity extension, or a vector bound with the next ID)");
-          identity = c.u(1); hidden = true; list_records = true;
+          if ((lw || rw) && FPLAN_TEST_ENV("FPLAN_TEST_IDEXT_BOUND")) {}  // TEST-ONLY red: 15.1's reading (a bound with the next ID)
+          else { identity = c.u(1); hidden = true; list_records = true; }
         } else if ((nb == 0x11 || nb == 0x21) && open) { identity = c.u(1); list_records = true; }
       }
       int64_t left = lw ? int64_t(c.u(lw)) : 0, right = rw ? int64_t(c.u(rw)) : 0;
       unsigned mode = (identity >> 4) & 3;
       if (mode == 0) throw ParseError("mode0 native ID width depends on unqualified extended-ID header flag");
-      if (mode == 3) last += 1; else last = c.u(W3[mode]);
+      if (mode == 3) { if (fresh) throw ParseError("per-name tree directory " + u2s(kd) + ": first value ID not explicit"); last += 1; } else last = c.u(W3[mode]); fresh = false;
       if (typed) plain_dt_num = c.u(2);
       if (hidden) { d.not_listed++; continue; }
-      s.id = last; s.bits = (left > right ? left - right : right - left) + 1; s.left = left; s.right = right;
+      s.id = last; s.bits = (left > right ? left - right : right - left) + 1; s.left = left; s.right = right; s.vtag = uint8_t(tag); s.va0 = uint8_t(identity);
     } else {
       if (tag != 0xd8) throw ParseError("only field-typed var 0xd8 qualified, got " + hx(tag));
       s.name = c.text(); uint64_t m = c.u(1);
-      if (m & 0x0f) throw ParseError("ext-identity/extended native var unsupported");
+      if (m & 0x0f) {
+        // a per-name dump: when a later tree directory's whole variable block is this one record, ending with the ordinary
+        // tail (ID, field ID, two attribute bytes) right before the block's last byte (0xff), the name is refused by name and
+        // the file goes on; the low mask bits are not read. Anywhere else the whole file stays refused.
+        // TEST-ONLY red (FPLAN_TEST_EXTMASK=whole): the whole file refused, as before
+        const unsigned md = (m >> 4) & 3; const size_t tail = (md == 3 || md == 0 ? 0 : W3[md]) + (m & 0x40 ? 4 : 2) + 2;
+        const bool alone = multi && kd > 0 && offset == vbase[kd] && md != 0 && md != 3 && !raw.empty() && raw.back() == 0xff && c.i + tail + 1 == c.n;
+        if (!alone || (FPLAN_TEST_ENV("FPLAN_TEST_EXTMASK") && !strcmp(FPLAN_TEST_ENV("FPLAN_TEST_EXTMASK"), "whole"))) throw ParseError("ext-identity/extended native var unsupported");
+        s.id = 0; s.bits = 0; s.left = 0; s.right = 0; s.pkg = true; s.why = D8_EXTMASK; c.i = c.n - 1;
+        unsuffixed.push_back(d.sig.size()); if (s.field_id != CLASS_FID && !under_class_root(d, s)) d.n_tree++;
+        d.sig.push_back(std::move(s)); continue;
+      }
       unsigned mode = (m >> 4) & 3;
       if (mode == 0) throw ParseError("mode0 native ID width depends on unqualified extended-ID header flag");
-      if (mode == 3) last += 1; else last = c.u(W3[mode]);
+      if (mode == 3) { if (fresh) throw ParseError("per-name tree directory " + u2s(kd) + ": first value ID not explicit"); last += 1; } else last = c.u(W3[mode]); fresh = false;
       uint64_t fid = c.u(m & 0x40 ? 4 : 2), f0 = c.u(1), f1 = c.u(1);
       if (f0 > 3 || !(f1 == 0 || f1 == 2)) throw ParseError("native var attributes unsupported");  // f0 1-3: as in the extended grammar (direction-like, no payload)
       auto ft = f.find(fid);
       if (ft == f.end()) throw ParseError("unknown field id");
-      s.id = last; s.field_id = int64_t(fid); s.bits = ft->second.bits; s.left = ft->second.left; s.right = ft->second.right;
+      s.id = last; s.field_id = int64_t(fid); s.vtag = 0xd8; s.va0 = uint8_t(f0); s.va1 = uint8_t(f1); s.vfid = int64_t(fid); s.bits = ft->second.bits; s.left = ft->second.left; s.right = ft->second.right;
     }
     unsuffixed.push_back(d.sig.size());
     if (!st.empty()) { member(); if (list_mut != 5 && !st.back().prefix.empty()) s.name = st.back().prefix + "." + s.name; }
@@ -964,18 +1060,29 @@ void native_vars_plain(const Raw& r, const Header& h, const FieldMap& f, Decl& d
     if (plain_dt_num >= 0) plain_dt.push_back({d.sig.size(), uint64_t(plain_dt_num)});
     d.sig.push_back(std::move(s));
   }
-  // struct members that name a datatype: carried as plain vectors (no value change). Named in the report: a decoded enum
-  // of the member's width counts in the enum note (labels not carried); any other reference counts as undecoded.
+  // variables that name a datatype: carried as plain vectors (no value change). Named in the report: a decoded enum of the
+  // variable's width counts in the enum note (labels not carried); any other reference counts as undecoded. Each
+  // directory's references are looked up in that directory's datatype group.
   if (!plain_dt.empty()) {
     DtTable dt{{}, "no datatype block"};  // a block that does not decode only changes the note (these members were carried before)
     if (!g.g[2].empty()) try { dt = decode_datatypes(join_decode(r, g.g[2])); } catch (const std::exception&) { dt = DtTable{{}, "datatype block not decoded"}; }
     for (auto& x : plain_dt) {
       auto it = dt.types.find(x.second);
       d.sig[x.first].dtype = it != dt.types.end() && it->second.why.empty() && it->second.bits == uint64_t(d.sig[x.first].bits) ? 0 : -2;
+      if (d.sig[x.first].dtype == 0) d.sig[x.first].en = d.enum_ix(~uint64_t(0), x.second, it->second);
     }
+    plain_dt.clear();
   }
   if (raw.empty() || raw.back() != 0xff) throw ParseError("missing variable stream terminator");
   if (!st.empty()) throw ParseError("struct record not closed");
+  if (multi) {
+    if (seq[kd].new_ids > (uint64_t(1) << 40) || intro + seq[kd].new_ids < intro) throw ParseError("tree directory ID count");
+    intro += seq[kd].new_ids;
+    for (size_t q = sig0; q < d.sig.size(); q++)
+      if (d.sig[q].id <= h.max_id_low && d.sig[q].id >= intro)
+        throw ParseError("tree directory " + u2s(kd) + " uses value ID " + u2s(d.sig[q].id) + " before it is introduced (" + u2s(intro) + ")");
+  }
+  }
   // list-file dumps: the extended path's naming, a vector name carries its range (a name whose text already ends with it,
   // e.g. struct members or names converted from VCD, is kept). The suffix goes at the end, so a struct path is unaffected.
   if (list_records && list_mut != 4) for (size_t k : unsuffixed) {
@@ -1063,10 +1170,11 @@ void parse_scope_stream(const Bytes& raw, const DefMap& defs, ScopeTab& tab, std
       if (child >= ch.size()) throw ParseError("field-def child outside parent names");
       name = ch[child];
     } else throw ParseError("unsupported scope tag " + hx(tag) + " at " + hx(pos));
+    int32_t scode = int32_t(tag);
     if (fid >= 0) {
       auto it = defs.find(uint64_t(fid));
       if (it == defs.end()) throw ParseError("unknown scope definition ID");
-      uint64_t k = it->second.kind;
+      uint64_t k = it->second.kind; scode = int32_t(0x1000 | k);
       // 2 = program instance (program ... endprogram): an instance scope like a module; its rows are static variables
       if (!(k == 0 || (k == 1 && multi_dir) || k == 2 || k == 3 || k == 4 || k == 5 || k == 6 || k == 7 || k == 8)) throw ParseError("unsupported field-def scope kind " + u2s(k) + " (" + it->second.definition + ")");  // 6/7 = function/task scopes; 1 = package root (later tree directories only)
     }
@@ -1079,7 +1187,7 @@ void parse_scope_stream(const Bytes& raw, const DefMap& defs, ScopeTab& tab, std
     if ((m & 4) && !(m & 8)) G.prev();
     const bool in_gen = tag == 0x21 || (!genport.empty() && genport.back());  // TEST-ONLY mutant FPLAN_TEST_GENPORT_VARS: a 0x21 scope read as linking variables
     if ((has || (tag == 0x21 && FPLAN_TEST_ENV("FPLAN_TEST_GENPORT_VARS"))) && in_gen) throw ParseError("generic interface port scope (tag 0x21) with variables of its own at " + hx(pos) + ": not supported");
-    uint32_t rec = tab.add(stack.empty() ? -1 : int32_t(stack.back()), std::move(name));
+    uint32_t rec = tab.add(stack.empty() ? -1 : int32_t(stack.back()), std::move(name)); tab.set_code(rec, scode);
     recs.push_back({fid});
     if (has && !links.emplace(off, rec).second) throw ParseError("duplicate scope variable link");
     stack.push_back(rec); genport.push_back(in_gen);
@@ -1087,7 +1195,7 @@ void parse_scope_stream(const Bytes& raw, const DefMap& defs, ScopeTab& tab, std
   }
 }
 
-struct VarRec { uint64_t off; uint8_t tag; uint64_t id; std::string name; uint64_t fid; uint8_t f0, f1; int64_t left, right, bits; int extra; int64_t row; int64_t dtype = -1; int32_t dt_st = -1; };
+struct VarRec { uint64_t off; uint8_t tag; uint64_t id; std::string name; uint64_t fid; uint8_t f0, f1; int64_t left, right, bits; int extra; int64_t row; int64_t dtype = -1; int32_t dt_st = -1; int32_t en = -1; };
 void ext_records(const Bytes& raw_in, bool ext, std::vector<VarRec>& out, bool first_dir = true) {
   // TEST-ONLY hook FPLAN_TEST_VRAW_APPEND=<file>: the file's bytes (whole variable records) are inserted before the final
   // 0xff of the first directory's variable block, so a test can plant a record kind no fixture dump holds
@@ -1135,6 +1243,8 @@ void ext_records(const Bytes& raw_in, bool ext, std::vector<VarRec>& out, bool f
       // Class-object records: 0xd3 / 0xdb open / close a class-object group (no payload); 0x3f = class handle (the 0x04
       // grammar plus one trailing byte after the ID); 0xda = class-object instance (the 0xd8 grammar, mask bit 2 set);
       // 0xd9 = one member row of the last instance (the 0xd5 grammar). All of them become per-name refusals.
+      // The 0xd3 opener is kept as a row of its own: a scope link may point at it (component recording level 0).
+      if (tag == 0xd3 && !FPLAN_TEST_ENV("FPLAN_TEST_CLASS_D3")) { EMIT(v); continue; }  // TEST-ONLY mutant: the opener dropped
       if (tag == 0xd3 || tag == 0xdb) continue;
       if (tag == 0x3f) {
         TXT(v.name); uint64_t m = c.u(1);
@@ -1461,7 +1571,7 @@ void native_vars_ext(const Raw& r, const Header& h, const FieldMap& fields, cons
           if (it == dt.types.end()) why = dt.rest.empty() ? "type number " + u2s(uint64_t(v.dtype)) + " not in the datatype block" : dt.rest;
           else if (!it->second.why.empty()) why = it->second.why;
           else if (it->second.bits != uint64_t(v.bits)) why = "enum width " + u2s(it->second.bits) + " differs from the var width " + u2s(uint64_t(v.bits));
-          if (why.empty()) { v.dt_st = 0; continue; }
+          if (why.empty()) { v.dt_st = 0; v.en = d.enum_ix(uint64_t(k), uint64_t(v.dtype), it->second); continue; }
           d.dtype_why.push_back(std::string(DTYPE_SKIP) + " (" + why + ")"); v.dt_st = int32_t(d.dtype_why.size());
         }
       }
@@ -1508,7 +1618,7 @@ void native_vars_ext(const Raw& r, const Header& h, const FieldMap& fields, cons
   }
   wt.add("dir_vars_tail");
   // resolve_records
-  struct Item { int64_t bits, left, right, fid; std::string name; uint32_t scope_rec; bool listed; uint64_t id; uint32_t dir = 0; int32_t dtype = -1; const char* why = nullptr; uint8_t ctag = 0; uint64_t big = 0; int64_t bigk = -1; };
+  struct Item { int64_t bits, left, right, fid; std::string name; uint32_t scope_rec; bool listed; uint64_t id; uint32_t dir = 0; int32_t dtype = -1; const char* why = nullptr; uint8_t ctag = 0; uint64_t big = 0; int64_t bigk = -1; int32_t en = -1; uint8_t vtag = 0, va0 = 0xff, va1 = 0xff; int64_t vfid = -1; };
   // (records become declarations directly, per chunk below)
   const uint64_t fbound = frow_bound();
   // Records resolve in parallel chunks (walk_threads()). Per record the scope is the last scope link at or before it in its
@@ -1520,6 +1630,21 @@ void native_vars_ext(const Raw& r, const Header& h, const FieldMap& fields, cons
   ArrayAliases al; if (needs) al = parse_array_aliases(r, h);
   wt.add("aliases");
   d.sig.reserve(d.sig.size() + nrows);
+  // class types: one row per member row index, in record order. An unpacked member gives one row per element (name[k]);
+  // a type whose members do not expand keeps the member names alone (no widths).
+  std::unordered_map<uint64_t, std::vector<FRow>> cls_rows;
+  for (auto& kv : fields) {
+    const Field& x = kv.second; if (x.tag != 0x19 || x.mfids.size() != x.members.size()) continue;
+    std::vector<FRow> t;
+    Err er = capture([&] {
+      for (size_t k = 0; k < x.mfids.size(); k++) {
+        uint64_t c = frow_count(fields, x.mfids[k], 0, 0, 0, fbound);
+        if (t.size() + c > fbound) throw ParseError("class type rows over the bound");
+        for (uint64_t i = 0; i < c; i++) t.push_back(frow_at(fields, x.members[k], x.mfids[k], 0, 0, 0, i));
+      }
+    });
+    if (!er) cls_rows.emplace(kv.first, std::move(t));
+  }
   const int WT = walk_threads(); uint64_t nhit = 0; uint32_t fragno = 0;
   std::set<std::pair<int64_t, int64_t>> big_seen;  // (scope record, field-def row) already refused as over the row bound
   for (auto& rows : frags) {
@@ -1539,8 +1664,8 @@ void native_vars_ext(const Raw& r, const Header& h, const FieldMap& fields, cons
       if (!it.listed) { P.not_listed++;
         if (carrier_rows) P.car.push_back({it.id, needs ? project_id(al, it.id) : it.id, it.bits, it.left, it.right, it.fid, it.dir, d.scopes.full(d.scopes.rnid[it.scope_rec]), it.name});
         return; }
-      Sig s; s.id = it.why ? 0 : needs ? project_id(al, it.id) : it.id; s.dir = it.dir; s.dtype = it.dtype; s.why = it.why; s.pkg = it.why != nullptr;
-      s.bits = it.bits; s.left = it.left; s.right = it.right; s.field_id = it.fid; s.scope = d.scopes.rnid[it.scope_rec]; s.ctag = it.ctag;
+      Sig s; s.id = it.why ? 0 : needs ? project_id(al, it.id) : it.id; s.dir = it.dir; s.dtype = it.dtype; s.en = it.en; s.why = it.why; s.pkg = it.why != nullptr;
+      s.bits = it.bits; s.left = it.left; s.right = it.right; s.field_id = it.fid; s.scope = d.scopes.rnid[it.scope_rec]; s.ctag = it.ctag; s.vtag = it.vtag; s.va0 = it.va0; s.va1 = it.va1; s.vfid = it.vfid;
       if (it.big) { s.big = it.big; s.pkg = true; s.id = 0; }  // declared with no value ID, refused (big_reason)
       s.name = std::move(it.name);
       if (s.bits > 1) s.name += "[" + i2s(s.left) + ":" + i2s(s.right) + "]";
@@ -1551,8 +1676,9 @@ void native_vars_ext(const Raw& r, const Header& h, const FieldMap& fields, cons
     perr[ci] = capture([&] {
     for (size_t ri = e0; ri < e1; ri++) {
     VarRec& v = rows[ri]; const int64_t scope = sc[ri];
+    if (v.tag == 0xd3) continue;  // class-object group opener: declares nothing
     if (scope < 0) throw ParseError("extended variable before scope link");
-    Item item; item.scope_rec = uint32_t(scope); item.id = v.id; item.dir = dirno;
+    Item item; item.scope_rec = uint32_t(scope); item.id = v.id; item.dir = dirno; item.vtag = v.tag;
       if (v.tag == 0x36 || v.tag == 0x38 || v.tag == 0x3e) {  // assertion records: declared by name, refused (ASSERT_SKIP)
         item.fid = -1; item.bits = 0; item.left = 0; item.right = 0; item.listed = true; item.name = std::move(v.name); item.why = ASSERT_SKIP;
         emit(std::move(item)); continue;
@@ -1560,8 +1686,14 @@ void native_vars_ext(const Raw& r, const Header& h, const FieldMap& fields, cons
       if (v.tag == 0x3f || v.tag == 0xda || v.tag == 0xd9) {  // class-object records: declared by name, refused (CLASS_SKIP)
         item.fid = CLASS_FID; item.bits = 0; item.left = 0; item.right = 0; item.listed = true; item.ctag = v.tag;
         if (v.tag == 0xd9) {
-          auto f = fields.find(v.fid);
-          item.name = (f != fields.end() && v.row >= 0 && uint64_t(v.row) < f->second.members.size()) ? f->second.members[size_t(v.row)] : "member#" + i2s(v.row);
+          auto ct = cls_rows.find(v.fid);
+          if (ct != cls_rows.end() && v.row >= 0 && uint64_t(v.row) < ct->second.size()) {
+            const FRow& fr = ct->second[size_t(v.row)]; item.name = fr.name; item.bits = fr.bits; item.left = fr.left; item.right = fr.right;
+            if (fr.bits == 1 && fr.fid >= 256) item.name += "[" + i2s(fr.left) + ":" + i2s(fr.right) + "]";  // one-bit member of a declared type: its range is part of the name
+          } else {
+            auto f = fields.find(v.fid);
+            item.name = (f != fields.end() && v.row >= 0 && uint64_t(v.row) < f->second.members.size()) ? f->second.members[size_t(v.row)] : "member#" + i2s(v.row);
+          }
         } else item.name = std::move(v.name);
         emit(std::move(item)); continue;
       }
@@ -1585,6 +1717,7 @@ void native_vars_ext(const Raw& r, const Header& h, const FieldMap& fields, cons
           emit(std::move(item)); continue;
         }
         FRow fr = frow_at(fields, e.name, e.fid, e.f0, e.f1, 0, uint64_t(v.row) - pre[k]);
+        item.va0 = e.f0; item.va1 = e.f1; item.vfid = int64_t(e.fid);
         item.name = std::move(fr.name); item.fid = fr.fid; item.bits = fr.bits; item.left = fr.left; item.right = fr.right; item.listed = true;
       } else if (v.tag == 0xd8) {
         const uint64_t ck = frow_count(fields, v.fid, v.f0, v.f1, 0, FROW_COUNT_ONLY);
@@ -1600,10 +1733,11 @@ void native_vars_ext(const Raw& r, const Header& h, const FieldMap& fields, cons
           emit(std::move(item)); continue;
         }
         FRow fr = frow_at(fields, v.name, v.fid, v.f0, v.f1, 0, 0);
+        item.va0 = v.f0; item.va1 = v.f1; item.vfid = int64_t(v.fid);
         item.name = std::move(v.name); item.fid = int64_t(v.fid); item.bits = fr.bits; item.left = fr.left; item.right = fr.right; item.listed = true;
       } else {
         item.name = std::move(v.name); item.fid = -1; item.bits = v.bits; item.left = v.left; item.right = v.right;
-        item.listed = !((v.extra < 0 ? 0 : v.extra) & 4); item.dtype = v.dtype < 0 ? -1 : v.dt_st >= 0 && !dt_unset_mut ? v.dt_st : -3;  // -3: never resolved -> refused
+        item.listed = !((v.extra < 0 ? 0 : v.extra) & 4); item.dtype = v.dtype < 0 ? -1 : v.dt_st >= 0 && !dt_unset_mut ? v.dt_st : -3; if (item.dtype == 0) item.en = v.en;  // -3: never resolved -> refused
       }
       emit(std::move(item));
     }
@@ -1620,6 +1754,23 @@ void native_vars_ext(const Raw& r, const Header& h, const FieldMap& fields, cons
   for (size_t ci = 0; ci < nch; ci++) { Sig* src = &d.sig[base + ci * CH];
     for (size_t k = 0; k < part[ci].n; k++) if (drop[ci].empty() || !drop[ci][k]) { if (o != base + ci * CH + k) d.sig[o] = std::move(src[k]); o++; } }
   d.sig.resize(o);
+  // class instances become scopes (<class>@<n> under the class scope). Each member row that follows its instance in the
+  // same class scope moves under it, along its member path (each "super." step is a scope).
+  if (!FPLAN_TEST_ENV("FPLAN_TEST_CLASS_FLAT")) {  // TEST-ONLY mutant: members left under the class scope
+    uint32_t cls = UINT32_MAX; int32_t inst = -1; uint64_t iid = 0; std::unordered_map<std::string, int32_t> sub;
+    for (size_t q = base; q < o; q++) { Sig& s = d.sig[q];
+      if (s.ctag == 0xda) { cls = s.scope; iid = s.id; inst = int32_t(d.scopes.add(int32_t(d.scopes.first[s.scope]), s.name)); sub.clear(); continue; }
+      if (s.ctag != 0xd9 || inst < 0 || s.scope != cls) { if (s.ctag != 0xd9) inst = -1; continue; }
+      int32_t at = inst; size_t i = 0, cut = s.name.find('[');
+      for (size_t j; (j = s.name.find('.', i)) != std::string::npos && j < cut; i = j + 1) {
+        const std::string path = s.name.substr(0, j); auto it = sub.find(path);
+        if (it == sub.end()) it = sub.emplace(path, int32_t(d.scopes.add(at, s.name.substr(i, j - i)))).first;
+        at = it->second;
+      }
+      s.scope = d.scopes.rnid[size_t(at)]; s.name.erase(0, i);
+      d.class_inst.emplace(s.scope, iid);
+    }
+  }
   for (auto& P : part) { d.not_listed += P.not_listed; d.n_tree += P.n_tree; if (carrier_rows) for (auto& c : P.car) carrier_rows->push_back(std::move(c)); }
   }
   if (nhit != links.size()) throw ParseError("scope variable link did not point at record boundary");
@@ -1679,6 +1830,80 @@ void native_vars_ext(const Raw& r, const Header& h, const FieldMap& fields, cons
   wt.add("plain_aliases"); wt.print(sequence.size());
 }
 
+// Transaction directory (UVM benches with transaction recording): right after the tree-directory sequence, a 0xff byte
+// in the 0xf0 directory layout (a word of new low value IDs, then the scope, variable and datatype block groups). Its
+// block offsets are relative: the first scope block is at the header word 0x498. Blocks decode as the tree's do.
+// Scope stream: 0xfe, a begin byte (link bits 0-1, as the tree's), then records: tag 0 + name + link byte (a new scope
+// under the current one), 0xfd + link byte (back to the parent; a link there names the parent again), ended by 0x40.
+// Variable stream: 0xbf, then 0xff (group end) or tag 0x26 records: name, a mask byte, then
+//   0xd0: u16 ID, u8, u16 type; type 303 (relation): u8, text; type 304 (attribute): u8, u16 reference
+//   0xf0: u8 flags (bit 1: u16 length + text follow), u16 ID, u8, u16 type 302 (stream), u8 tail (0: u16 count + count u16)
+// A record belongs to the scope of the last link at or before it. Records under the begin link (no scope) are not
+// declared. Each other record is declared by name, without values (TRANS_SKIP). Anything else: nothing is declared and
+// the reason is kept (Decl::trans_why); the file reads as without the directory.
+void trans_records(const Raw& r, Decl& d) {
+  if (FPLAN_TEST_ENV("FPLAN_TEST_TRANS_DROP")) return;  // TEST-ONLY red: the transaction directory not read
+  uint64_t o = r.u(0x400, 8); const unsigned n = r.u(0x100, 1) == 1 ? 8 : 4;
+  if (o >= r.n || r.b[o] != 0xf0) return;
+  while (o < r.n && r.b[o] == 0xf0) { o += 1 + n; for (int k = 0; k < 3; k++) { uint64_t c = r.u(o, 4); o += 4 + 12 * c; } }
+  if (o >= r.n || r.b[o] != 0xff) return;
+  struct Rec { int32_t scope; std::string name; uint64_t id; };
+  std::vector<Rec> out; std::vector<std::pair<int32_t, std::string>> scopes;  // (parent, name)
+  Err e = capture([&] {
+    o += 1 + n; std::vector<Blk> g[3];
+    for (int k = 0; k < 3; k++) { uint64_t c = r.u(o, 4); o += 4; if (c > 64) throw ParseError("transaction directory block count");
+      for (uint64_t i = 0; i < c; i++) { g[k].push_back({r.u(o, 8), r.u(o + 8, 4)}); o += 12; } }
+    if (g[0].empty() || g[1].empty()) throw ParseError("transaction directory without scope or variable blocks");
+    const uint64_t at = r.u(0x498, 8);
+    if (at < g[0][0].off) throw ParseError("transaction directory base");
+    const uint64_t base = at - g[0][0].off;
+    std::vector<Bytes> sb, vb;
+    for (auto& x : g[0]) { r.need(base + x.off, x.size); sb.push_back(dec(r.b + base + x.off, x.size, {1, 1})); }
+    for (auto& x : g[1]) { r.need(base + x.off, x.size); vb.push_back(dec(r.b + base + x.off, x.size, {1, 1})); }
+    for (size_t k = 1; k < sb.size(); k++) if (sb[k] != Bytes{0xfe, 0x00, 0xff}) throw ParseError("transaction scope block " + u2s(k) + " not empty");
+    for (size_t k = 1; k < vb.size(); k++) if (vb[k] != Bytes{0xbf}) throw ParseError("transaction variable block " + u2s(k) + " not empty");
+    std::map<uint64_t, int32_t> links;  // variable offset -> scope (-1: none)
+    Cursor c(sb[0]); ScopeGrammar G{c}; static const uint8_t fe = 0xfe; c.expect(&fe, 1);
+    std::vector<int32_t> st; uint64_t off;
+    auto lk = [&](uint64_t m) { if (m & ~uint64_t(3)) throw ParseError("transaction scope link flags " + hx(m));
+      if (G.link(m, off) && !links.emplace(off, st.empty() ? -1 : st.back()).second) throw ParseError("duplicate transaction scope link"); };
+    lk(c.u(1));
+    for (;;) {
+      uint64_t tag = c.u(1);
+      if (tag == 0x40) { c.end(); if (!st.empty()) throw ParseError("unbalanced transaction scope stack"); break; }
+      if (tag == 0xfd) { if (st.empty()) throw ParseError("transaction scope stack underflow"); st.pop_back(); lk(c.u(1)); continue; }
+      if (tag != 0) throw ParseError("transaction scope tag " + hx(tag));
+      std::string nm = c.text(); if (nm.empty()) throw ParseError("unnamed transaction scope");
+      scopes.push_back({st.empty() ? -1 : st.back(), std::move(nm)}); st.push_back(int32_t(scopes.size() - 1)); lk(c.u(1));
+      if (st.size() > 64 || scopes.size() > 100000) throw ParseError("transaction scope limit");
+    }
+    Cursor v(vb[0]); static const uint8_t bf = 0xbf; v.expect(&bf, 1); int32_t cur = -2;
+    while (v.i < v.n) {
+      auto it = links.find(v.i); if (it != links.end()) cur = it->second;
+      uint64_t tag = v.u(1); if (tag == 0xff) continue;
+      if (tag != 0x26) throw ParseError("transaction variable tag " + hx(tag));
+      std::string nm = v.text(); if (nm.empty()) throw ParseError("unnamed transaction record");
+      uint64_t m = v.u(1), id, ty;
+      if (m == 0xd0) { id = v.u(2); v.u(1); ty = v.u(2);
+        if (ty == 303) { v.u(1); v.skip_text(); } else if (ty == 304) { v.u(1); v.u(2); } else throw ParseError("transaction record type " + u2s(ty)); }
+      else if (m == 0xf0) { uint64_t fl = v.u(1);
+        if (fl & ~uint64_t(0x12)) throw ParseError("transaction stream flags " + hx(fl));
+        if (fl & 2) { uint64_t L = v.u(2), s0 = v.i; v.skip_text(); if (v.i - s0 != L) throw ParseError("transaction attribute length"); }
+        id = v.u(2); v.u(1); ty = v.u(2); if (ty != 302) throw ParseError("transaction stream type " + u2s(ty));
+        uint64_t t = v.u(1); if (t == 0) { uint64_t k = v.u(2); for (uint64_t j = 0; j < k; j++) v.u(2); } }
+      else throw ParseError("transaction record mask " + hx(m));
+      if (cur == -2) throw ParseError("transaction record before any scope link");
+      if (cur >= 0) out.push_back({cur, std::move(nm), id});
+      if (out.size() > DECL_LIMIT) throw ParseError("transaction record limit");
+    }
+    if (links.size() && links.rbegin()->first >= v.n) throw ParseError("transaction scope link past the variable stream");
+  });
+  if (e) { d.trans_why = e.msg; return; }
+  std::vector<uint32_t> rec(scopes.size());
+  for (size_t k = 0; k < scopes.size(); k++) rec[k] = d.scopes.add(scopes[k].first < 0 ? -1 : int32_t(rec[size_t(scopes[k].first)]), scopes[k].second);
+  for (auto& x : out) { Sig s; s.id = x.id; s.bits = 0; s.left = 0; s.right = 0; s.field_id = CLASS_FID; s.scope = d.scopes.rnid[rec[size_t(x.scope)]]; s.name = x.name; s.ctag = 0x26; d.sig.push_back(std::move(s)); }
+}
+
 Decl native_vars(const Raw& r, bool skip_dirs) {
   Header h = read_header(r);
   if (r.b[0x3b] != 11) throw ParseError("unsupported file configuration");
@@ -1686,8 +1911,23 @@ Decl native_vars(const Raw& r, bool skip_dirs) {
   parse_fields(read_field_stream(r), fields, defs);
   Decl d;
   for (auto& kv : fields) if (kv.second.tag == 0x19 || kv.second.tag == 0 || kv.second.tag == 2) d.class_fids.insert(kv.first);
+  for (auto& kv : fields) if (kv.second.builtin_unknown >= 0) d.builtin_unknown_fids[kv.first] = uint64_t(kv.second.builtin_unknown);
+  for (auto& kv : fields) d.ftag[kv.first] = kv.second.tag;
+  for (auto& kv : fields) {  // built-in base of each field type: arrays (0x0f / 0x10) and enums (1) name their base; built-in IDs are below 256
+    uint64_t f = kv.first; int64_t b = -1; bool ve = false;
+    for (int step = 0; step < 64; step++) {
+      if (f < 256) { b = int64_t(f); break; }
+      auto it = fields.find(f); if (it == fields.end()) break;
+      const int t = it->second.tag; if (t != 0x0f && t != 0x10 && t != 1) break;
+      if (t == 1) ve = true;
+      f = it->second.base;
+    }
+    d.fbase[kv.first] = b; d.fvia_enum[kv.first] = ve;
+    if (kv.second.tag == 1) { d.fenum[kv.first] = kv.first; if (!kv.second.elabels.empty()) d.fenum_tab[kv.first] = {kv.second.elabels, kv.second.evals}; }
+  }
   if (!defs.empty()) native_vars_ext(r, h, fields, defs, d, skip_dirs);
   else native_vars_plain(r, h, fields, d);
+  trans_records(r, d);
   return d;
 }
 
@@ -2046,6 +2286,17 @@ std::vector<std::string> dotted_parts(const std::string& s) {
   out.push_back(s.substr(st));
   return out;
 }
+// a scope component under a class-object root: any string the format allows (UTF-8, no byte < 0x20, no 0x7f)
+bool match_class_scope(const std::string& s) {
+  if (s.empty()) return false;
+  for (size_t i = 0; i < s.size();) { const uint8_t c = uint8_t(s[i]);
+    if (c < 0x20 || c == 0x7f) return false;
+    size_t n = c < 0x80 ? 1 : (c & 0xe0) == 0xc0 ? 2 : (c & 0xf0) == 0xe0 ? 3 : (c & 0xf8) == 0xf0 ? 4 : 0;
+    if (!n || (n > 1 && c < 0xc2) || i + n > s.size()) return false;
+    for (size_t k = 1; k < n; k++) if ((uint8_t(s[i + k]) & 0xc0) != 0x80) return false;
+    i += n; }
+  return true;
+}
 std::string token(const std::string& text, bool name, const char* label) {
   if (!(name ? match_name(text) : match_scope(text))) throw ParseError(std::string("plan: ambiguous/unsupported ") + label);
   if (!(1 <= text.size() && text.size() <= MAX_NAME_BYTES)) throw ParseError("plan: name length limit");
@@ -2222,7 +2473,7 @@ struct TextArena {
 };
 struct StreamOut {
   const char* tp = nullptr;  // R text (in a TextArena); tlen bytes
-  uint64_t derived = 0, nrec = 0, textlen = 0;
+  uint64_t derived = 0, nrec = 0, textlen = 0, first = 0;
   uint32_t err = 0, rerr = 0, tlen = 0;  // ErrTab rows: err = the status message, rerr = a record check
   uint8_t status = 0;  // 0 ok, 1 records ParseError (refusal), 2 other walk error (rejection), 3 excluded, 4 other
   bool has_derived = false, late = false;
@@ -2346,7 +2597,7 @@ void build_impl(const uint8_t* data, size_t n, const Options& opt, Result& res) 
   }
 
   const char* R_CLAIM_NOLINKS = "port copy: values not linked yet; computed values refused: port links were not decoded, so a force or deposit cannot be ruled out";
-  const char* R_CLAIM_OWN = "port copy: values not linked yet; computed values refused: a port copy in this file has its own stream and no force log was given (a force or deposit is possible)";
+  const char* R_CLAIM_OWN = forcelog::CLAIM_OWN;         // shared with the merge's per-name lift (run_plan_threaded.cpp)
   const char* R_CLAIM_OWN_UNLISTED = "port copy: values not linked yet; computed values refused: a port copy in this file has its own stream that the force log does not list";
   const char* R_CLAIM_FORCED = forcelog::CLAIM_FORCED;   // shared with the merge's lift (run_plan_threaded.cpp)
   const char* R_CLAIM_UNUSABLE = "port copy: values not linked yet; computed values refused: the force log could not be used, so a force or deposit cannot be ruled out";
@@ -2419,6 +2670,14 @@ void build_impl(const uint8_t* data, size_t n, const Options& opt, Result& res) 
       std::unordered_set<uint64_t> own_comp, own_ids, listed_ids;  // own_ids: port copies that show their own (or a refused) stream
       if (!noguard) for (auto& kv : pl.link) { uint64_t z = resolve_alias(decl.plain, kv.first);
         if (!decl.plain.count(kv.first) && (loc.flagged.count(z) || has_values(kv.first))) { own_comp.insert(find(kv.first)); own_ids.insert(kv.first); } }
+      // --own-streams-out: every member of a net (link pairs + alias table) where a port copy has its own stream. The per-name
+      // own-stream rule refuses by name each computed name that reads such a member without a stored stream of its own, so a
+      // value written on one copy of the net is never replaced by another copy's values.
+      if (opt.own_streams && !own_comp.empty()) {
+        std::vector<uint64_t>& os = res.own_streams;
+        for (auto& kv : pl.link) for (uint64_t id : {kv.first, kv.second}) if (own_comp.count(find(id))) os.push_back(id);
+        for (auto& kv : decl.plain) for (uint64_t id : {kv.first, kv.second}) if (own_comp.count(find(id))) os.push_back(id);
+        std::sort(os.begin(), os.end()); os.erase(std::unique(os.begin(), os.end()), os.end()); }
       // File-wide rule (on by default with links; --no-links-file-rule turns it off): a port copy with its own stream anywhere in
       // the file shows that something wrote on a port side. Without a usable force log, a write that left no stream on another
       // net cannot be seen, so no port copy in this file is linked. With a usable force log the forced components are known
@@ -2501,7 +2760,9 @@ void build_impl(const uint8_t* data, size_t n, const Options& opt, Result& res) 
         }
         if (fl_state == "unusable") res.force_report += "-\t-\t-\twhole_file\tunusable: " + fl_why + "\t0\n";
       }
-      own_file = opt.links_file_rule && !own_comp.empty() && fl_state != "used";
+      // --own-stream-links (the per-name own-stream rule, FSDB2WCZ_OWN_STREAMS=per-name): an own stream is a value producer, not a
+      // file-wide flag. Only the nets with an own-stream copy keep their links refused (per component, below); the others are linked.
+      own_file = opt.links_file_rule && !opt.own_stream_links && !own_comp.empty() && fl_state != "used";
       // Values computed from the design source cannot see a force or deposit. Evidence of one: a port copy with its own stream
       // (own_comp) or a port copy whose own stream the converter refused (--exclude-streams on the re-plan, e.g. a late start).
       bool own_ev = !own_comp.empty();
@@ -2571,6 +2832,8 @@ void build_impl(const uint8_t* data, size_t n, const Options& opt, Result& res) 
                      (fl_why.empty() ? std::string() : " force_log_error \"" + fl_why + "\"") +
                      std::string() + (mut_on ? " TEST_MUTANT_moved " + std::to_string(mut_moved) : std::string()) + (noguard ? " TEST_NOGUARD own_stream_guard_off" : "");
   }
+  // class members of a primitive type (a member row with a width) are carried as plain vectors under their instance scope
+  for (auto& g : decl.sig) if (g.ctag == 0xd9 && g.bits > 0 && !g.pkg && under_class_root(decl, g) && !FPLAN_TEST_ENV("FPLAN_TEST_CLASS_NOVALUES")) g.field_id = -1;  // TEST-ONLY red: members stay refused
   const auto& S = decl.sig;
   if (opt.ids) {  // --ids: declaration-order id map (decl_index idcode resolved field_id bits left right full_name)
     res.ids = "# FSIDS1 columns=decl_index idcode resolved field_id bits left right full_name\n";
@@ -2594,6 +2857,8 @@ void build_impl(const uint8_t* data, size_t n, const Options& opt, Result& res) 
     if (S[i].pkg) { refusals.push_back({S[i].big ? big_reason(S[i].big) : std::string(S[i].why ? S[i].why : PKG_SKIP), i}); continue; }
     if (S[i].dtype > 0) { refusals.push_back({decl.dtype_why[size_t(S[i].dtype - 1)], i}); continue; }
     if (S[i].dtype < -2) { refusals.push_back({std::string(DTYPE_SKIP) + " (datatype reference not resolved)", i}); continue; }  // never carried by default
+    if (S[i].field_id >= 0 && !decl.builtin_unknown_fids.empty()) { auto bu = decl.builtin_unknown_fids.find(uint64_t(S[i].field_id));
+      if (bu != decl.builtin_unknown_fids.end()) { refusals.push_back({std::string(BUILTIN_SKIP) + " (built-in type " + u2s(bu->second) + ")", i}); continue; } }
     if (!decl.plain_copies.empty()) {
       auto pc = decl.plain_copies.find(i);
       if (pc != decl.plain_copies.end()) {
@@ -2601,9 +2866,9 @@ void build_impl(const uint8_t* data, size_t n, const Options& opt, Result& res) 
         if (own) { copy_refused++; refusals.push_back({"list-dump copy: an earlier declaration of this name carries values of its own", i}); continue; }
       }
     }
-    if (S[i].field_id == CLASS_FID || (S[i].field_id >= 0 && decl.class_fids.count(uint64_t(S[i].field_id))) ||
-        under_class_root(decl, S[i])) {
-      const char* why = S[i].ctag == 0xda ? CLASS_INST : S[i].ctag == 0xd9 ? CLASS_MEMBER : S[i].ctag == 0x3f ? CLASS_HANDLE : CLASS_SKIP;
+    if (!class_value(S[i]) && (S[i].field_id == CLASS_FID || (S[i].field_id >= 0 && decl.class_fids.count(uint64_t(S[i].field_id))) ||
+        under_class_root(decl, S[i]))) {
+      const char* why = S[i].ctag == 0x26 ? TRANS_SKIP : S[i].ctag == 0xda ? CLASS_INST : S[i].ctag == 0xd9 ? CLASS_MEMBER : S[i].ctag == 0x3f ? CLASS_HANDLE : CLASS_SKIP;
       if (!(FPLAN_TEST_ENV("FPLAN_TEST_CLASS_DROP") && S[i].ctag == 0xd9)) refusals.push_back({why, i});  // TEST-ONLY mutant: member rows dropped silently
       continue; }  // class objects (any var under the class-object roots): never grouped with value IDs
     gent.push_back({S[i].id, i});
@@ -2654,6 +2919,91 @@ void build_impl(const uint8_t* data, size_t n, const Options& opt, Result& res) 
   std::vector<Stream> streams; std::vector<std::string> text_table; bool text_loaded = false; (void)text_loaded;
   std::vector<std::pair<uint64_t, std::string>> typed_why;  // DIAGNOSTIC: typed streams left refused (stream id, why)
   if (opt.typed) res.typed = "FSTYPED1\n";
+  if (opt.decl_codes) {  // --decl-codes (DIAGNOSTIC): S <code|-|mixed> <one|amb> <path>, V <source> <bits> <enum|-> <tag> <attr0> <attr1> <record field id> <field id> <base id> <enum field id> <path>, N/M every decoded enum, F/L every field-def enum (labels, value bytes)
+    std::string o; auto put_path = [&](std::string& x, const std::vector<std::string>& c) { x += std::to_string(c.size()); for (auto& t : c) { x += ' '; x += hexs(t); } };
+    const auto& SC = decl.scopes;
+    for (uint32_t id = 0; id < SC.size(); id++) {
+      const int32_t c = id < SC.code.size() ? SC.code[id] : -1; auto comp = SC.components(id); if (comp.empty()) continue;
+      std::string mx; if (c == -2) { auto m = SC.mixed.find(id); std::vector<int32_t> v = m == SC.mixed.end() ? std::vector<int32_t>() : m->second; std::sort(v.begin(), v.end()); mx = "mixed"; for (auto x : v) mx += ":" + hx(uint64_t(x)); }
+      o += std::string("S ") + (c == -1 ? std::string("-") : c == -2 ? mx : hx(uint64_t(c))) + (SC.ambiguous[id] ? " amb " : " one "); put_path(o, comp); o += '\n';
+    }
+    for (uint32_t k = 0; k < decl.enums.size(); k++) {
+      const DtType& t = decl.enums[k];
+      o += "N " + std::to_string(k) + " " + std::to_string(t.bits) + " " + (t.name.empty() ? std::string("-") : hexs(t.name)) + " " + std::to_string(t.mem.size()) + "\n";
+      for (auto& m : t.mem) o += "M " + std::to_string(m.second) + " " + hexs(m.first) + "\n";
+    }
+    auto bf_of = [&](int64_t fid) { if (fid < 0) return std::string("-"); auto it = decl.fbase.find(uint64_t(fid)); return it == decl.fbase.end() ? std::string("-") : std::to_string(it->second); };
+    auto ef_of = [&](int64_t fid) { if (fid < 0) return std::string("-"); auto it = decl.fenum.find(uint64_t(fid)); return it == decl.fenum.end() ? std::string("-") : std::to_string(it->second); };
+    for (auto& kv : decl.fenum_tab) {
+      o += "F " + std::to_string(kv.first) + " " + std::to_string(kv.second.first.size()) + "\n";
+      for (size_t k = 0; k < kv.second.first.size(); k++) o += "L " + hexs(kv.second.first[k]) + " " + hexs(kv.second.second[k]) + "\n";
+    }
+    for (const Sig& g : S) {
+      std::string src;
+      if (g.pkg) src = "pkg"; else if (g.field_id == CLASS_FID) src = "class";
+      else if (g.dtype == 0 && g.en >= 0) src = "enum";
+      else if (g.dtype > 0 || g.dtype == -3) src = "refused-dtype";
+      else if (g.field_id >= 0) { auto ft = decl.ftag.find(uint64_t(g.field_id)); src = ft != decl.ftag.end() ? "ftag:" + hx(uint64_t(ft->second)) : "fid:" + std::to_string(g.field_id); }
+      else src = "ord";
+      auto comp = SC.components(g.scope); if (comp.empty()) continue;
+      for (auto& t : dotted_parts(g.name)) comp.push_back(t);
+      o += "V " + src + " " + std::to_string(g.bits) + " " + (g.dtype == 0 && g.en >= 0 ? std::to_string(g.en) : std::string("-")) + " " + hx(g.vtag) + " " + hx(g.va0) + " " + hx(g.va1) + " " + std::to_string(g.vfid) + " " + std::to_string(g.field_id) + " " + bf_of(g.field_id) + " " + ef_of(g.field_id) + " "; put_path(o, comp); o += '\n';
+    }
+    res.decl_codes = o;
+  }
+  if (opt.decl) {  // --decl side file (FSDECL1 body): proven scope kinds, var types and enum tables; counts of what stayed default
+    const auto& SC = decl.scopes; std::vector<declside::Scope> sc(SC.size()); std::vector<declside::Enum> en; std::vector<declside::Var> vs;
+    for (uint32_t id = 0; id < SC.size(); id++) {
+      int32_t c = id < SC.code.size() ? SC.code[id] : -1;
+      if (c == -2) {  // records disagree: exactly one scope tag and one field-def kind make a pair code (its own row)
+        auto m = SC.mixed.find(id);
+        if (m != SC.mixed.end() && m->second.size() == 2) {
+          int32_t t = std::min(m->second[0], m->second[1]), f = std::max(m->second[0], m->second[1]);
+          if (t >= 0 && t < 0x100 && (f & ~0xff) == 0x1000) c = declside::decl_mix(t, f);
+        }
+      }
+      sc[id] = {c, bool(SC.ambiguous[id])};
+    }
+    for (auto& t : decl.enums) en.push_back({t.bits, t.name, t.mem});
+    std::unordered_map<uint64_t, int32_t> fen;  // enum field ID -> its table in en (-1: values with x / z bits, or over 64 bits)
+    auto field_enum = [&](uint64_t fid) -> int32_t {
+      auto it = fen.find(fid); if (it != fen.end()) return it->second;
+      int32_t ix = -1; auto t = decl.fenum_tab.find(fid);
+      if (t != decl.fenum_tab.end() && !t->second.second.empty()) {
+        declside::Enum e{uint64_t(t->second.second[0].size()), std::string(), {}}; bool two = e.bits <= 64;
+        for (size_t k = 0; two && k < t->second.first.size() && k < t->second.second.size(); k++) {
+          const std::string& vb = t->second.second[k]; if (vb.size() != e.bits) { two = false; break; }
+          uint64_t x = 0; for (char b : vb) { if (b != 0 && b != 1) { two = false; break; } x = (x << 1) | uint64_t(b); }  // one byte per bit, msb first
+          e.mem.push_back({t->second.first[k], x});
+        }
+        if (two && t->second.first.size() == t->second.second.size()) { ix = int32_t(en.size()); en.push_back(std::move(e)); }
+      }
+      fen[fid] = ix; return ix;
+    };
+    for (const Sig& g : S) {
+      if (g.pkg || g.field_id == CLASS_FID || g.field_id == 16 || g.field_id == 19 || g.field_id == 20) continue;  // refused rows; real/string/event typed already
+      int32_t code = -1;
+      if (g.dtype == 0 && g.en >= 0) code = 1;
+      else if (g.field_id >= 0 && g.field_id < 256) code = int32_t(0x200 | g.field_id);  // a built-in base type
+      else if (g.field_id >= 0) {
+        // a user-defined field type: its built-in base (through arrays) is the type the reference reader reports for the
+        // name, so it takes that base's row; an enum on the way keeps the enum code (unproven), a struct / union its tag
+        auto bt = decl.fbase.find(uint64_t(g.field_id)); auto ve = decl.fvia_enum.find(uint64_t(g.field_id));
+        if (ve != decl.fvia_enum.end() && ve->second) code = 0x300;  // a field-def enum: its own table when the field is the enum itself
+        else if (bt != decl.fbase.end() && bt->second >= 0 && bt->second < 256) code = int32_t(0x200 | bt->second);
+        else { auto ft = decl.ftag.find(uint64_t(g.field_id)); if (ft != decl.ftag.end() && ft->second >= 0) code = int32_t(0x100 | ft->second); }
+      }
+      declside::Var v{code, g.field_id >= 0, g.scope, g.en, &g.name};
+      if (code == 0x300) v.en = decl.fenum.count(uint64_t(g.field_id)) ? field_enum(uint64_t(g.field_id)) : -1;
+      if (g.vtag == 0xd5 && g.va0 != 0xff && g.va1 != 0xff) { v.kcode = int32_t(0x500 | g.va1); v.dcode = int32_t(0x600 | g.va0); }  // field-def element row: kind, direction
+      v.bits = g.bits > 0 ? uint64_t(g.bits) : 0;
+      vs.push_back(v);
+    }
+    const char* t = FPLAN_TEST_ENV("FPLAN_TEST_DECL_PROVEN");
+    declside::Out d = declside::emit(sc, en, vs, [&](uint32_t id) { return SC.components(id); }, [](const std::string& n) { return dotted_parts(n); }, t && !strcmp(t, "all") ? declside::ALL : t && !strcmp(t, "none") ? declside::NONE : declside::TABLE);
+    res.decl = std::move(d.body); res.decl_set = d.set; res.decl_scopes = d.scopes; res.decl_note = std::move(d.note);
+  }
+  rss_mark("decl_side");
   std::vector<uint32_t> sdecl;  // every stream's declarations, one array (Stream::decls)
   for (uint32_t pg = 0; pg < phys.size(); pg++) {
     const std::pair<uint64_t, U32Span> ph{phys.key[pg], phys[pg]};
@@ -2698,7 +3048,13 @@ void build_impl(const uint8_t* data, size_t n, const Options& opt, Result& res) 
       size_t b = c * ScopeToks::CH, e = std::min(nrec, b + ScopeToks::CH); std::string& A = stok.arena[c]; auto& O = stok.off[c]; O.reserve(e - b + 1);
       for (size_t a = b; a < e; a++) {
         O.push_back(uint32_t(A.size()));
-        std::string t; Err x = capture([&] { t = token(SC.rname[a], false, "scope component"); });
+        std::string t; Err x = capture([&] {
+          if (SC.croot[SC.rnid[a]] && !FPLAN_TEST_ENV("FPLAN_TEST_CLASS_NAMERULE")) {  // TEST-ONLY red: the plain scope rule
+            const std::string& c = SC.rname[a];
+            if (!match_class_scope(c)) throw ParseError("plan: ambiguous/unsupported scope component");
+            if (c.size() > MAX_NAME_BYTES) throw ParseError("plan: name length limit");
+            t = hexbytes((const uint8_t*)c.data(), c.size());
+          } else t = token(SC.rname[a], false, "scope component"); });
         if (x) stok.rerr[a] = SET.add(std::move(x)); else A += t;
       }
       O.push_back(uint32_t(A.size()));
@@ -2781,7 +3137,7 @@ void build_impl(const uint8_t* data, size_t n, const Options& opt, Result& res) 
     if (ex != opt.exclude_streams.end()) { o.status = 3; o.err = ET.msg(ex->second); return; }
     Err e = capture([&] { walk(loc, sm.logical, false, opt.accept_derived, recs, o.has_derived, o.derived); });
     if (e) { o.status = e.kind == 1 ? 1 : 2; o.err = ET.msg(e.kind == 1 ? refusal_reason(e.msg) : e.msg); if (e.kind == 3) o.status = 4; return; }
-    if (!recs.empty() && !loc.periods.empty() && rec_first_t(loc, recs[0]) > loc.periods[0].begin) o.late = true;
+    if (!recs.empty() && !loc.periods.empty() && rec_first_t(loc, recs[0]) > loc.periods[0].begin) { o.late = true; o.first = rec_first_t(loc, recs[0]); }
     for (size_t j = 0; j < sm.decls.size(); j++) decl_tok(sm.decls[j], dtok[k][j]);
     o.nrec = recs.size();
     const bool TX = opt.emit_text, SP = opt.emit_struct;
@@ -2823,6 +3179,28 @@ void build_impl(const uint8_t* data, size_t n, const Options& opt, Result& res) 
   rss_mark("stream_loop");
   // Stream loop in plan order.
   std::vector<size_t> good; std::vector<Derived> derived;
+  // --late-class: a stream that starts after the dump start is carried when every declaration on it is a class member
+  // carried with values and its first time is its instance's creation time: the time of the instance stream's one event
+  // (one bus record, one change, begin == end). Any other late stream keeps LATE_SKIP.
+  std::unordered_map<uint64_t, uint64_t> inst_time;  // instance value ID -> creation time (UINT64_MAX: none)
+  auto creation_time = [&](uint64_t iid) {
+    auto it = inst_time.find(iid); if (it != inst_time.end()) return it->second;
+    uint64_t t = UINT64_MAX; const uint64_t sid = resolve_alias(decl.plain, iid);
+    if (in_loc(sid)) { std::vector<Rec> rr; bool hd = false; uint64_t dv = 0;
+      Err e = capture([&] { walk(loc, logical_of(sid), false, opt.accept_derived, rr, hd, dv); });
+      if (!e && !hd && rr.size() == 1 && rr[0].kind == K_BUS && rr[0].count == 1 && rr[0].begin == rr[0].end) t = rr[0].begin; }
+    if (t != UINT64_MAX && FPLAN_TEST_ENV("FPLAN_TEST_LATE_INST_SHIFT")) t++;  // TEST-ONLY red: the creation time one tick late
+    inst_time.emplace(iid, t); return t; };
+  // the reason for a late stream: nullptr = carried; STATIC_SKIP = class members of two or more instances (a static
+  // member) whose creation times are not all the stream's first time; else LATE_SKIP
+  auto late_class_why = [&](const Stream& sm, const StreamOut& o) -> const char* {
+    if (!opt.late_class || !sm.decls.n) return LATE_SKIP;
+    bool all = true; std::unordered_set<uint64_t> insts;
+    for (auto s : sm.decls) { if (!class_value(S[s])) return LATE_SKIP;
+      auto ci = decl.class_inst.find(S[s].scope); if (ci == decl.class_inst.end()) return LATE_SKIP;
+      insts.insert(ci->second); if (creation_time(ci->second) != o.first) all = false; }
+    if (!all) return insts.size() > 1 ? STATIC_SKIP : LATE_SKIP;
+    res.late_ok += std::to_string(sm.rep) + ' ' + std::to_string(o.first) + '\n'; res.late_ok_vars += sm.decls.n; return nullptr; };
   for (size_t k = 0; k < streams.size(); k++) {
     StreamOut& o = so[k]; Stream& sm = streams[k];
     const std::string& oerr = ET[o.err].msg;
@@ -2832,7 +3210,7 @@ void build_impl(const uint8_t* data, size_t n, const Options& opt, Result& res) 
     if (o.status == 1) { for (auto s : sm.decls) refusals.push_back({"records: " + oerr, s}); continue; }
     if (o.has_derived) for (auto s : sm.decls) derived.push_back({S[s].id, sm.stream_id, o.derived, sig_full(decl, S[s])});
     if (o.has_derived && !opt.derived_prefix) { for (auto s : sm.decls) refusals.push_back({DERIVED_SKIP, s}); continue; }
-    if (o.late) { for (auto s : sm.decls) refusals.push_back({LATE_SKIP, s}); continue; }
+    if (o.late) if (const char* why = late_class_why(sm, o)) { for (auto s : sm.decls) refusals.push_back({why, s}); continue; }
     {
       auto name_err = [&](const DeclTok& d) { const Err& x = ET[d.err]; return x.kind == 1 && x.msg.compare(0, strlen(NAME_PREFIX), NAME_PREFIX) == 0; };
       auto dt = dtok[k];
@@ -2853,11 +3231,14 @@ void build_impl(const uint8_t* data, size_t n, const Options& opt, Result& res) 
   // planned, so the side step keeps the file's other computed names. TEST-ONLY red (FPLAN_TEST_ONENAME_BLOCK=1): such a
   // declaration blocks the strict plan again (the old whole-file refusal).
   const bool onename_blocks = FPLAN_TEST_ENV("FPLAN_TEST_ONENAME_BLOCK") != nullptr;
+  // A transaction record (TRANS_SKIP) has no value kind: it is refused by name on the strict route too, so the side step
+  // keeps the file's computed names. TEST-ONLY red (FPLAN_TEST_TRANS_BLOCK=1): a transaction record blocks the strict plan.
+  const bool trans_blocks = FPLAN_TEST_ENV("FPLAN_TEST_TRANS_BLOCK") != nullptr;
   static const char* const NAME_REASON = NAME_PREFIX + 6;  // "ambiguous/unsupported ...", as pushed above (prefix "plan: " dropped)
-  auto onename_reason = [&](const std::string& r) { return r == LATE_SKIP || r == NAME_SHARED || r.compare(0, strlen(NAME_REASON), NAME_REASON) == 0; };
+  auto onename_reason = [&](const std::string& r) { return r == LATE_SKIP || r == STATIC_SKIP || r == NAME_SHARED || r.compare(0, strlen(NAME_REASON), NAME_REASON) == 0; };
   auto blocking_count = [&]() {
     std::map<std::string, uint64_t> c;
-    for (auto& x : refusals) if (x.first != STRING_SKIP && x.first != REAL_SKIP && x.first != EVENT_SKIP && x.first != DERIVED_SKIP && x.first != NOINDEX && x.first != PKG_SKIP && !class_reason(x.first) && x.first != FLAGS_SKIP && (assert_blocks || x.first != ASSERT_SKIP) && (onename_blocks || !onename_reason(x.first))) c[x.first]++;
+    for (auto& x : refusals) if (x.first != STRING_SKIP && x.first != REAL_SKIP && x.first != EVENT_SKIP && x.first != DERIVED_SKIP && x.first != NOINDEX && x.first != PKG_SKIP && !class_reason(x.first) && (trans_blocks || x.first != TRANS_SKIP) && x.first != FLAGS_SKIP && (assert_blocks || x.first != ASSERT_SKIP) && (onename_blocks || !onename_reason(x.first))) c[x.first]++;
     return c;
   };
   if (!opt.allow_partial) {
@@ -3200,7 +3581,7 @@ void build_impl(const uint8_t* data, size_t n, const Options& opt, Result& res) 
   res.derived = std::move(derived);
   std::map<std::string, uint64_t> by_reason;
   for (auto& x : refusals) by_reason[x.first]++;
-  uint64_t nstring = 0, nreal = 0, nevent = 0, nderived = 0, nlate = 0, npkg = 0, nbig = 0, nd8 = 0, nclass = 0, ncinst = 0, ncmem = 0, nchand = 0, nflags = 0, ndtype = 0, nassert = 0, nname = 0; std::unordered_set<uint64_t> noindex_ids; std::map<std::string, std::unordered_set<uint64_t>> excl;
+  uint64_t nstring = 0, nreal = 0, nevent = 0, nderived = 0, nlate = 0, nstatic = 0, npkg = 0, nbig = 0, nd8 = 0, nclass = 0, ncinst = 0, ncmem = 0, nchand = 0, ntrans = 0, nflags = 0, ndtype = 0, nassert = 0, nname = 0; std::unordered_set<uint64_t> noindex_ids; std::map<std::string, std::unordered_set<uint64_t>> excl;
   for (auto& x : res.refusals) {
     if (x.reason == STRING_SKIP) nstring++;
     if (x.reason == REAL_SKIP) nreal++;
@@ -3209,9 +3590,11 @@ void build_impl(const uint8_t* data, size_t n, const Options& opt, Result& res) 
     if (x.reason == CLASS_INST) ncinst++;
     if (x.reason == CLASS_MEMBER) ncmem++;
     if (x.reason == CLASS_HANDLE) nchand++;
+    if (x.reason == TRANS_SKIP) ntrans++;
     if (x.reason == FLAGS_SKIP) nflags++;
     if (x.reason == DERIVED_SKIP) nderived++;
     if (x.reason == LATE_SKIP) nlate++;
+    if (x.reason == STATIC_SKIP) nstatic++;
     if (x.reason == NOINDEX) noindex_ids.insert(x.ident);
     if (x.excluded) excl[x.reason].insert(x.ident);
     if (x.reason == PKG_SKIP) npkg++;
@@ -3233,6 +3616,8 @@ void build_impl(const uint8_t* data, size_t n, const Options& opt, Result& res) 
   if (nflags) lab.push_back("PARTIAL: " + u2s(nflags) + " vars on native IDs with undecoded summary flags not carried");
   if (nclass) lab.push_back("PARTIAL: " + u2s(nclass) + " class-object vars not carried (run-time objects: " + u2s(ncinst) + " instances, " + u2s(ncmem) + " member rows, " +
                             u2s(nchand) + " handles, " + u2s(nclass - ncinst - ncmem - nchand) + " other)");
+  if (ntrans) lab.push_back("PARTIAL: " + u2s(ntrans) + " transaction records not carried");
+  if (!decl.trans_why.empty()) lab.push_back("PARTIAL: transaction directory not read (" + decl.trans_why + ")");
   if (!decl.class_fids.empty() && uv_orph) lab.push_back("PARTIAL: " + u2s(uv_orph) + " of " + u2s(uv_with) + " value-carrying IDs have no declaration (class-object layout)");
   if (ue_orph && decl.skipped_dirs.empty()) lab.push_back("PARTIAL: " + u2s(ue_orph) + " value-carrying IDs have no declaration (a later tree directory declares nothing)");
   for (auto& sd : decl.skipped_dirs) lab.push_back("PARTIAL: tree directory " + u2s(sd.k) + " not read (" + sd.why + "): its names are not carried; " + u2s(dir_listed.count(sd.k) ? dir_listed[sd.k] : 0) + " value IDs it introduces listed by ID");
@@ -3240,6 +3625,7 @@ void build_impl(const uint8_t* data, size_t n, const Options& opt, Result& res) 
   if (nderived) lab.push_back("PARTIAL: " + u2s(nderived) + " reader-computed vars not carried (stored prefix only in FSDB)");
   if (nname) lab.push_back("PARTIAL: " + u2s(nname) + " vars with an unsupported name spelling not carried (refused by name)");
   if (nlate) lab.push_back("PARTIAL: " + u2s(nlate) + " late-start vars not carried (earlier values via an undecoded port link)");
+  if (nstatic) lab.push_back("PARTIAL: " + u2s(nstatic) + " static class members not carried (shared by instances created at different times)");
   if (!noindex_ids.empty()) lab.push_back("PARTIAL: " + u2s(noindex_ids.size()) + " port-collapsed IDs not carried (driver link unknown)");
   for (auto& kv : excl) {
     const std::string& why = kv.first;
@@ -3263,8 +3649,12 @@ void build_impl(const uint8_t* data, size_t n, const Options& opt, Result& res) 
   if (n_enum || n_dtund) {  // vars of a decoded enum datatype: stored values carried as plain vectors of the enum width (not PARTIAL); only when present
     auto at = std::find_if(kv.begin(), kv.end(), [](const std::pair<std::string, std::string>& x) { return x.first == "label"; });
     std::string note = u2s(n_enum) + " vars of an enum datatype carried as plain vectors: " + ENUM_NOTE;
-    if (n_dtund) note += "; " + u2s(n_dtund) + " struct members name a datatype that is not decoded: carried as plain vectors";
+    if (n_dtund) note += "; " + u2s(n_dtund) + " vars name a datatype that is not decoded: carried as plain vectors";
     kv.insert(at, {"enum_vars_note", jstr(note)});
+  }
+  if (opt.decl) {  // only with --decl, so every other report keeps its bytes (sorted-key order kept)
+    auto at = std::find_if(kv.begin(), kv.end(), [](const std::pair<std::string, std::string>& x) { return x.first == "declarations"; });
+    kv.insert(at, {"decl_note", jstr(res.decl_note)});
   }
   if (decl.not_listed) {  // only when present, so every other report keeps its bytes (sorted-key order kept)
     auto at = std::find_if(kv.begin(), kv.end(), [](const std::pair<std::string, std::string>& x) { return x.first == "refused"; });

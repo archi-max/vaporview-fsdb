@@ -203,3 +203,26 @@ export async function answerComputed(ask: Ask, req: Record<string, any>, range: 
   }
   return null;
 }
+
+// vscode-port: the 1-point windows [t, t+1] that answered computed ids, shared by the readers asking the same point
+// (inline values, the link, Trace) and kept for the open (bounded). Only an answer is kept: the helper's reply to a
+// cancelled request ({"cancelled": true}: no error, no result; another reader moved on and aborted) was kept before, and
+// every later read of that point said "no answer" for the whole open. A reader that gets a shared reply someone else
+// cancelled asks again (its own abort, if any, cancels that request).
+export class PointWindowCache {
+  private map = new Map<string, Promise<HelperReply>>();
+  constructor(private readonly max = 4096) {}
+  get size(): number { return this.map.size; }
+  clear(): void { this.map.clear(); }
+  // live(): false once the file was closed or reloaded (the reply is then left alone and not kept)
+  get(key: string, request: () => Promise<HelperReply>, live: () => boolean = () => true): Promise<HelperReply> {
+    let p = this.map.get(key);
+    if (!p) {
+      p = request();
+      p.then((r) => { if (!r.line || r.line.error || r.line.cancelled || !r.line.result || !live()) {this.map.delete(key);} }, () => this.map.delete(key));
+      if (this.map.size >= this.max) {this.map.delete(this.map.keys().next().value as string);}
+      this.map.set(key, p);
+    }
+    return p.then((r) => (r.line && r.line.cancelled && live() ? request() : r));
+  }
+}

@@ -751,6 +751,13 @@ export class Viewport {
 
     if (time === null) {
       labelElement.style.display = 'none';
+      // vscode-port: a null alt marker (a session or undo state without one) clears it, so its line,
+      // the viewer state and a saved session have none; upstream only hid the label and kept the old time.
+      if (markerType !== 0) {
+        viewerState.altMarkerTime = null;
+        this.updateMarker();
+        this.updateScrollContainer();
+      }
       return;
     }
 

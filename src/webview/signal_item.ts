@@ -1,8 +1,9 @@
+import { noValueTag } from '../cmux/shared/value_format'; // vscode-port: never a bare "no value"
 import { type NetlistId, type RowId, type ValueChange, EnumData, EnumEntry, NameType, VariableEncoding, CollapseState, type BitRangeSource, type SignalSeparatorContext, type NetlistVariableContext, CustomVariableContext, SignalGroupContext, SavedRowItem, SavedSignalSeparator, SavedNetlistVariable, SavedCustomVariable, SavedSignalGroup, type SavedSlices } from '../common/types';
 import { ActionType, type EventHandler } from './event_handler';
 import { dataManager, viewport, viewerState, events, rowHandler, vscodeWrapper, styles, config, windowCache } from "./vaporview"; // cmux: windowed loading
 import { EnumValueFormat, formatBinary, formatHex, formatString, type ValueFormat } from "./value_format";
-import { type WaveformRenderer, setRenderBounds } from "./renderer";
+import { type WaveformRenderer, setRenderBounds, drawNoValueRow } from "./renderer";
 import type { WaveformData } from "./data_manager";
 import { labelsPanel, getParentGroupId } from "./vaporview"; // cmux: getParentGroupId for slices
 import { bitRangeString, createInstancePath } from '../common/functions';
@@ -298,6 +299,9 @@ export class NetlistVariable extends SignalItem implements RowItem {
   public max: number = 0;
   public readonly missingSignal: boolean;
   public sliceGroupId: number = 0; // cmux: the SliceGroup holding its slices, 0 for none
+  public noValue: string | undefined = undefined; // vscode-port: declared, no values in the file: the reason
+  public noValueText = ''; // vscode-port: what the row last drew for it
+  public requested = false; // vscode-port: signal data was asked for this row
 
   constructor(
     public readonly rowId: RowId,
@@ -395,6 +399,9 @@ export class NetlistVariable extends SignalItem implements RowItem {
     const lastSelectedClass = viewerState.lastSelectedSignal === this.rowId ? 'last-selected' : '';
     const selectorClass = isSelectedClass + ' ' + lastSelectedClass;
     const height        = getRowHeightCssClass(this.rowHeight);
+    if (this.noValue !== undefined) { // vscode-port: "no value", never a value or x
+      return `<div class="value-display-item ${selectorClass} ${height}" id="value-${this.rowId}" data-vscode-context="${htmlQuotedAttribute(this.vscodeContext)}"><p style="color:var(--vscode-disabledForeground)" title="${htmlQuotedAttribute(this.noValue)}">no value (${noValueTag(this.noValue)})</p></div>` + sliceElements(this, false);
+    }
     const joinString    = '<p style="color:var(--vscode-foreground)">-></p>';
     const parseValue    = this.valueFormat.formatString;
     const valueIs9State = this.valueFormat.is9State;
@@ -470,6 +477,7 @@ export class NetlistVariable extends SignalItem implements RowItem {
 
   public renderWaveform() {
 
+    if (this.noValue !== undefined) {drawNoValueRow(this, this.noValue); this.wasRendered = true; return;} // vscode-port
     if (this.signalId === undefined) {return;}
     const data = dataManager.valueChangeData[this.signalId];
 

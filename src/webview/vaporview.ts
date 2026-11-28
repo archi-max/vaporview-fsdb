@@ -143,7 +143,7 @@ export function createWebviewContext(): WebviewStateEvent {
 
   return {
     markerTime: viewerState.markerTime ?? undefined,
-    altMarkerTime: viewerState.altMarkerTime ?? undefined,
+    altMarkerTime: viewerState.altMarkerTime, // vscode-port: null (no alt marker) is sent, not dropped
     displayTimeUnit: viewport.displayTimeUnit,
     selectedSignal: selectedNetlistId,
     selectedSignalCount: viewerState.selectedSignal.length,
@@ -464,6 +464,11 @@ export const vscodeWrapper = new VscodeWrapper(events);
 export const dataManager   = new WaveformDataManager(events);
 export const windowCache   = new WindowCache(); // cmux: windowed loading (protocol v2)
 export const rowHandler    = new RowHandler(events);
+// vscode-port (0.1.1, e2e): a row's no-value state by netlist id (bridge-novalue.test.cjs reads it through the bridge)
+(window as unknown as {__vaporviewRowState: (id: number) => unknown}).__vaporviewRowState = (netlistId: number) => {
+  const item = Object.values(rowHandler.rowItems).find((r) => r instanceof NetlistVariable && r.netlistId === netlistId) as NetlistVariable | undefined;
+  return item ? {noValue: item.noValue ?? null, drawnText: item.noValueText, requested: item.requested} : null;
+};
 export const controlBar    = new ControlBar(events);
 export const viewport      = new Viewport(events);
 export const labelsPanel   = new LabelsPanels(events);

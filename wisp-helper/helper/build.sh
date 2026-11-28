@@ -54,3 +54,8 @@ $CXX -std=gnu++17 $OPT -pthread -Wall -Wextra -Wno-unused-parameter $INC -I"$D/s
 wait $P1; [ -z "$P2" ] || wait $P2; [ -z "$P3" ] || wait $P3
 $CXX -pthread -o "$OUT/wisp-helper" "$OUT/main.o" "$OUT/lib.o" $EXTRA "$OUT/zstddec.o" -lz
 echo "built $OUT/wisp-helper"
+# the test build for tests/check.sh: the same core with its test settings compiled in (-DWISP_TEST_HOOKS); not shipped
+echo "c++ src/main.cpp (test settings)"
+$CXX -std=gnu++17 $OPT -pthread -Wall -Wextra -Wno-unused-parameter $INC -I"$D/src" -DWISP_BUILD_ID="\"$BID\"" -DWISP_TEST_HOOKS -c "$D/src/main.cpp" -o "$OUT/main-test.o"
+$CXX -pthread -o "$OUT/wisp-helper-test" "$OUT/main-test.o" "$OUT/lib.o" $EXTRA "$OUT/zstddec.o" -lz
+echo "built $OUT/wisp-helper-test"

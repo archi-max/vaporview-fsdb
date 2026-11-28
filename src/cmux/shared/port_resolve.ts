@@ -13,27 +13,28 @@ export type ConnectionOf = (path: string, time: number) => Promise<ConnectionSte
 /** State 2 : resolved through the design. The value may be the simulator's x/z when its inputs really are. */
 export interface ResolvedPort { value: string; via: string; dumped: false }
 /** Why a NO VALUE (state 3) signal could not be computed. */
-export type NotComputable = 'noSingleDriver' | 'notAConnection' | 'cycle' | 'depth' | 'dependsOnNoValue' | 'failed';
+export type NotComputable = 'noSingleDriver' | 'notAConnection' | 'cycle' | 'depth' | 'dependsOnNoValue' | 'failed' | 'noDesign';
 /** State 3 : no value. Never shown or evaluated as x. */
 export interface NoValue { noValue: true; reason: 'notDumped' | 'notComputable'; why?: NotComputable; path: string }
 export type PortValue = ResolvedPort | NoValue;
 export const isNoValue = (v: unknown): v is NoValue => !!v && (v as NoValue).noValue === true;
 
 export const MAX_PORT_DEPTH = 6;
-export const RESOLVABLE_KINDS = ['portIn', 'portOut', 'assign'];
+export const RESOLVABLE_KINDS = ['portIn', 'portOut', 'assign', 'comb'];
 
 const WHY: Record<NotComputable, string> = {
   noSingleDriver: 'no single driver', notAConnection: 'not a port connection or continuous assign', cycle: 'a connection cycle',
   depth: `more than ${MAX_PORT_DEPTH} connections deep`, dependsOnNoValue: 'it depends on a signal with no value', failed: 'the design model could not evaluate it',
+  noDesign: 'no design is set up for tracing; see Set up tracing (a slang profile or vaporview.trace.designArgs)',
 };
 /** "no value (not in the dump)" / "no value (not computable: no single driver)". */
 export function noValueText(v: NoValue | { reason: string; why?: string }): string {
   return v.reason === 'notDumped' ? 'no value (not in the dump)' : `no value (not computable: ${WHY[v.why as NotComputable] || v.why || 'unknown'})`;
 }
 
-/** "dbg_top.en1 (port connection)" / "... (continuous assign)". */
+/** "dbg_top.en1 (port connection)" / "... (continuous assign)" / "... (always_comb)" (an exact always_comb / always @* step). */
 export function viaText(kind: string, via: string): string {
-  return `${via} (${kind === 'assign' ? 'continuous assign' : 'port connection'})`;
+  return `${via} (${kind === 'assign' ? 'continuous assign' : kind === 'comb' ? 'always_comb' : 'port connection'})`;
 }
 
 export class PortResolver {

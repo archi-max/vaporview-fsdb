@@ -27,5 +27,6 @@
   "vaporview.enableAnimations": false,
   "vaporview.promptLoadSettings": "Never",
   "vaporview.wisp.verifyStart": "open",
-  "editor.stickyScroll.enabled": false
+  "editor.stickyScroll.enabled": false,
+  "editor.occurrencesHighlight": "off"
 }

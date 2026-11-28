@@ -36,12 +36,15 @@ export function signalWidth(name: string, model: Json): number | null {
   if (!name || name.startsWith('$') || !model || !model.signals) { return null; }
   const s = model.signals[name];
   if (s) { return Number(s.width) || 0; }
-  const m = /^(.*)\[(-?\d{1,10})\]$/.exec(name);
-  if (!m) { return null; }
-  const a = model.signals[m[1]] && model.signals[m[1]].array;
+  // (an element: arr[k]; of a multi-dimensional array, one index per dimension: arr[i][j], its leaf width)
+  const md = /^([^[]+)((?:\[-?\d{1,10}\])+)$/.exec(name);
+  if (!md) { return null; }
+  const a = model.signals[md[1]] && model.signals[md[1]].array;
   if (!a) { return null; }
-  const i = Number(m[2]);
-  return Math.min(a.lo, a.hi) <= i && i <= Math.max(a.lo, a.hi) ? Number(a.elemWidth) || 0 : null;
+  const ix = [...md[2].matchAll(/\[(-?\d{1,10})\]/g)].map((x) => Number(x[1]));
+  const ranges: number[][] = [[a.lo, a.hi], ...(a.dims || [])];
+  if (ix.length !== ranges.length || ix.some((k, i) => k < Math.min(ranges[i][0], ranges[i][1]) || k > Math.max(ranges[i][0], ranges[i][1]))) { return null; }
+  return Number(a.dims ? a.leafWidth : a.elemWidth) || 0;
 }
 
 /** The prefixes mapping design paths onto the dump: what is left once common trailing segments go. */
@@ -154,7 +157,13 @@ export class TraceCore {
     if (!st || st.error || !st.driver) { return undefined; }
     const leaves = (st.fanin || []).filter((f: Json) => f.role === 'data' && f.path).map((f: Json) => f.path);
     const codes = (st.reasons || []).map((r: Json) => r.code);
-    return { value: typeof st.predicted === 'string' ? st.predicted : undefined, kind: st.driver.kind, via: leaves.length ? leaves.join(', ') : (st.stmt && st.stmt.src) || p,
+    // An always_comb / always @* that writes it (CVA6 sram.sv p_align: wdata_aligned) is a hop only
+    // when its step is exact (re-executed on the dump's inputs); else it stays a procedure, which the resolver does not
+    // cross (the same "no value" as before).
+    // Exact here: nothing approximate but the target's own absence from the dump (valueTrust), and the run writes every
+    // bit of it (final: the whole value, not the last part write).
+    const comb = st.driver.kind === 'proc' && st.driver.comb && st.valueTrust === 'exact' && typeof st.final === 'string';
+    return { value: comb ? st.final : typeof st.predicted === 'string' ? st.predicted : undefined, kind: comb ? 'comb' : st.driver.kind, via: leaves.length ? leaves.join(', ') : (st.stmt && st.stmt.src) || p,
       inputsNoValue: codes.includes('notDumped') || codes.includes('noValueCondition'), multiDriven: codes.includes('multiDriven') };
   }
   /** (shared entry) The value of a signal the dump lacks, through its connection. */
@@ -256,16 +265,42 @@ export async function resolveDumpPath(bound: Bound, dumpPath: string[], mapping?
     const pre = prefixes(row, designPath.split('.'));
     return { kind: 'signal', designPath, designPrefix: pre.designPrefix, dumpPrefix: pre.dumpPrefix, dumpPath: row.join('.') };
   };
+  // A name inside a generate block that the block does not declare (gen_a.gen_b.flush_i, as inline values and the
+  // debugger name a word read there) is the enclosing scope's, as SystemVerilog resolves it upward: the innermost
+  // scope that declares it, up to the instance's own signal. Not through a struct (a prefix that is a signal), and the
+  // dump row drops the same scopes, so the value is read from the signal's own row.
+  const upward = async (designPath: string, row: string[]): Promise<{ designPath: string; row: string[]; width: number } | null> => {
+    const found = await design.lookup(designPath, generation);
+    if (!found || !found.instance) { return null; }
+    const segs = found.name.split('.');
+    if (segs.length < 2 || segs.some((x) => !x || x.startsWith('$'))) { return null; }
+    const m = await design.model(found.instance, generation);
+    for (let i = 1; i < segs.length; i++) { if (signalWidth(segs.slice(0, i).join('.'), m) !== null) { return null; } }
+    const leaf = segs[segs.length - 1];
+    for (let keep = segs.length - 2; keep >= 0; keep--) {
+      const name = segs.slice(0, keep).concat([leaf]).join('.');
+      const width = signalWidth(name, m);
+      if (width === null) { continue; }
+      const tail = row.slice(row.length - segs.length).join('.') === found.name;
+      return { designPath: found.instance + '.' + name, row: tail ? row.slice(0, row.length - segs.length + keep).concat([leaf]) : row, width };
+    }
+    return null;
+  };
   const rows: string[][] = [dumpPath];
   const r = /^(.*)\[(\d{1,9}):(\d{1,9})\]$/.exec(dumpPath[dumpPath.length - 1]);
   if (r && !dumpPath[dumpPath.length - 1].startsWith('\\')) { rows.push(dumpPath.slice(0, -1).concat([r[1]])); }
   const rowWidth = r ? Math.abs(Number(r[2]) - Number(r[3])) + 1 : null;
   const { tops, instances } = await design.hierarchy(generation);
-  for (const [k, row] of rows.entries()) {
-    const ok = async (dp: string) => { const w = await isSig(dp); return w !== null && (k === 0 || w === rowWidth); };
+  // The design path a dump row names (as is, by the user's mapping, or under another root), or null.
+  const find = async (row: string[], k: number, accept: (dp: string) => Promise<boolean> = async () => true): Promise<{ dp: string; row: string[] } | null> => {
+    const ok = async (dp: string) => { const w = await isSig(dp); return w !== null && (k === 0 || w === rowWidth) && await accept(dp); };
     const mapped = mapping ? mapping(row.join('.')) : null;
-    if (mapped && await ok(mapped)) { return result(mapped, row); }
-    if (await ok(row.join('.'))) { return result(row.join('.'), row); }
+    if (mapped && await ok(mapped)) { return { dp: mapped, row }; }
+    if (await ok(row.join('.'))) { return { dp: row.join('.'), row }; }
+    for (const dp of mapped ? [mapped, row.join('.')] : [row.join('.')]) {
+      const up = await upward(dp, row);
+      if (up && (k === 0 || up.width === rowWidth) && await accept(up.designPath)) { return { dp: up.designPath, row: up.row }; }
+    }
     for (let i = 1; i < row.length; i++) {
       const rest = row.slice(i).join('.');
       const roots = [...tops, ...instances.filter((p) => p.split('.').pop() === row[i - 1])];
@@ -274,7 +309,32 @@ export async function resolveDumpPath(bound: Bound, dumpPath: string[], mapping?
         const dp = root ? root + '.' + rest : rest;
         if (seen.has(dp)) { continue; }
         seen.add(dp);
-        if (await ok(dp)) { return result(dp, row); }
+        if (await ok(dp)) { return { dp, row }; }
+      }
+    }
+    return null;
+  };
+  for (const [k, row] of rows.entries()) {
+    const f = await find(row, k);
+    if (f) { return result(f.dp, f.row); }
+  }
+  // vscode-port: a signal the dump names through an interface's modport (master[6].Slave.w_data:
+  // a scope per modport under the interface instance) is the interface's own signal (master[6].w_data), when that
+  // interface has the modport and the modport has the port. The dump row keeps its name (the value is read there).
+  for (const [k, row] of rows.entries()) {
+    for (let i = row.length - 2; i >= 1; i--) {
+      const mp = row[i];
+      const leaf = row[row.length - 1];
+      const f = await find(row.slice(0, i).concat(row.slice(i + 1)), k, async (cand) => {
+        const found = await design.lookup(cand, generation);
+        if (!found) { return false; }
+        const m = await design.model(found.instance, generation);
+        const ports = ((m && m.modports) || []).filter((x: Json) => x.name === mp).flatMap((x: Json) => x.ports || []);
+        return ports.some((pt: Json) => pt.name === leaf || pt.internal === leaf);
+      });
+      if (f) {
+        const pre = prefixes(row.slice(0, i).concat(row.slice(i + 1)), f.dp.split('.'));
+        return { kind: 'signal', designPath: f.dp, designPrefix: pre.designPrefix, dumpPrefix: pre.dumpPrefix, dumpPath: row.join('.') };
       }
     }
   }
@@ -283,7 +343,9 @@ export async function resolveDumpPath(bound: Bound, dumpPath: string[], mapping?
     if (found) {
       const m = await design.model(found.instance, generation);
       const rest = found.name.split('.');
-      if (rest.length >= 2 && rest[0] && !rest[0].startsWith('$') && signalWidth(rest[0], m) === null) {
+      // (a generate block of the instance is elaborated: its signals are named under it, gen_a.x)
+      const genScope = Object.keys((m && m.signals) || {}).some((k) => k.startsWith(rest[0] + '.'));
+      if (rest.length >= 2 && rest[0] && !rest[0].startsWith('$') && signalWidth(rest[0], m) === null && !genScope) {
         return { kind: 'notElaborated', instance: found.instance + '.' + rest[0] };
       }
     }

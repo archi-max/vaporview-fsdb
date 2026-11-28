@@ -6,7 +6,12 @@ readme_assets/**
 .gitignore
 .DS_Store
 node_modules/**
-!node_modules/@vscode/codicons/**
+# the webview's codicon font (src/extension_core/viewer_provider.ts loads dist/codicon.css, which loads codicon.ttf)
+!node_modules/@vscode/codicons/dist/codicon.css
+!node_modules/@vscode/codicons/dist/codicon.ttf
+!node_modules/@vscode/codicons/LICENSE
+!node_modules/@vscode/codicons/LICENSE-CODE
+!node_modules/@vscode/codicons/package.json
 out/**/*.map
 # vscode-port: the link unit tests compile here (npm run test:link-unit); never shipped
 out/link-test/**
@@ -18,6 +23,8 @@ Cargo.*
 .*/**
 # vscode-port: dev-only files never ship (tools/check-vsix.sh enforces it)
 tools/**
+# vscode-port: internal notes (FSDB format); never shipped, never exported (check-vsix + public-export refuse them)
+internal/**
 test/**
 packages/**
 dist-vsix/**

@@ -12,7 +12,10 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..')
 // The Mac window is 1440x840: a 1600x1000 content area does not fit a 14-inch display (1512x982 points; macOS clamps
 // it to 895 px). Mac baselines (baseline-mac/) are separate from the Linux ones anyway.
 const MAC_W = 1440, MAC_H = 840;
-const userData = fs.mkdtempSync(path.join(os.tmpdir(), 'vv-e2e-'));
+// vscode-port: E2E_USER_DATA=<dir> reuses that profile (a second window session of the same profile and
+// folder, e.g. cold-open run twice); default a fresh temp profile per run.
+const userData = process.env.E2E_USER_DATA ? (fs.mkdirSync(process.env.E2E_USER_DATA, { recursive: true }), process.env.E2E_USER_DATA)
+  : fs.mkdtempSync(path.join(os.tmpdir(), 'vv-e2e-'));
 // vscode-port: E2E_VISUAL=1 runs test/visual/*.visual.cjs with fixed settings (theme, zoom, fonts, no
 // chat/minimap/tips, solid cursor, no animations) and a pinned VS Code, so screenshots compare across runs.
 const visual = process.env.E2E_VISUAL === '1';
@@ -23,6 +26,12 @@ if (visual) {
   // checkout has no packaged bin/ helper). Not visible in any shot.
   if (process.env.E2E_WISP_HELPER) { vs['vaporview.wispHelperPath'] = process.env.E2E_WISP_HELPER; }
   fs.writeFileSync(path.join(userData, 'User', 'settings.json'), JSON.stringify(vs, null, 2));
+}
+// vscode-port: a cold-open run (E2E_OPEN_FILES) opens FSDB / WCZ before any test can set the helper path,
+// so the run's helper goes into the profile's settings up front (as a user's settings would hold it).
+if (!visual && process.env.E2E_OPEN_FILES && process.env.E2E_WISP_HELPER) {
+  fs.mkdirSync(path.join(userData, 'User'), { recursive: true });
+  fs.writeFileSync(path.join(userData, 'User', 'settings.json'), JSON.stringify({ 'vaporview.wispHelperPath': process.env.E2E_WISP_HELPER }, null, 2));
 }
 const version = process.env.VSCODE_VERSION || (visual ? fs.readFileSync(path.join(root, 'test/visual/VSCODE_VERSION'), 'utf8').trim() : 'stable');
 // vscode-port: VS Code >= 1.147 on macOS names its binary Contents/MacOS/Code, while
@@ -41,7 +50,19 @@ const workspace = process.env.E2E_NOSRC === '1' ? fs.mkdtempSync(path.join(os.tm
 // vscode-port: E2E_EXT_PATH runs the tests against another build of the extension (an installed one,
 // for demo-sweep: its dist carries the same env-guarded e2e hooks); default this checkout.
 const extPath = process.env.E2E_EXT_PATH || root;
-const launchArgs = [workspace,
+// vscode-port: E2E_OPEN_FILES=<comma list of absolute paths> are passed on the launch command line, as
+// `code run.fsdb` does (cold-open: VS Code resolves those tabs before the extension activates)
+// Entries: a path (relative to this checkout, or absolute), or @twin:<fixture .vcd> = that fixture's E2E_FORMAT twin
+// (<E2E_FIXTURES_FMT_DIR>/<fmt>/<rel>.sim.<fmt>, else .<fmt>), as the suite's helpers resolve it.
+const openFiles = (process.env.E2E_OPEN_FILES || '').split(',').filter(Boolean).map((f) => {
+  if (!f.startsWith('@twin:')) { return path.resolve(root, f); }
+  const rel = f.slice(6), fmt = String(process.env.E2E_FORMAT || 'fsdb').toLowerCase();
+  if (fmt === 'vcd') { return path.resolve(root, rel); }
+  const base = path.join(process.env.E2E_FIXTURES_FMT_DIR || '', fmt, rel.replace(/\.vcd$/i, ''));
+  return [base + '.sim.' + fmt, base + '.' + fmt].find((t) => fs.existsSync(t)) || base + '.' + fmt;
+});
+process.env.E2E_OPEN_FILES = openFiles.join(',');
+const launchArgs = [workspace, ...openFiles,
   // vscode-port: visual runs without E2E_EXTENSIONS_DIR get an empty extensions dir and NO --disable-extensions.
   // --disable-extensions raises a late "All installed extensions are temporarily disabled" toast (seen again on
   // 9785a6c with the empty dir too), which closes the row menu mid-scenario and keeps shots from settling; with an empty
@@ -50,7 +71,7 @@ const launchArgs = [workspace,
     : visual ? [`--extensions-dir=${path.join(userData, 'extensions')}`] : ['--disable-extensions']), '--disable-gpu', '--disable-workspace-trust',
   '--skip-welcome', '--skip-release-notes', `--user-data-dir=${userData}`,
   ...(process.env.SCALE_CDP_PORT ? [`--remote-debugging-port=${process.env.SCALE_CDP_PORT}`] : [])]; // webview profiling
-const testsEnv = { VAPORVIEW_E2E: '1', E2E_FILTER: process.env.E2E_FILTER || '', E2E_EXCLUDE: process.env.E2E_EXCLUDE || '', E2E_ROOT: root, E2E_VISUAL: visual ? '1' : '', E2E_SLANG_ROUTE: process.env.E2E_SLANG_ROUTE || '',
+const testsEnv = { VAPORVIEW_E2E: '1', E2E_FILTER: process.env.E2E_FILTER || '', E2E_OPEN_FILES: process.env.E2E_OPEN_FILES || '', E2E_EXCLUDE: process.env.E2E_EXCLUDE || '', E2E_ROOT: root, E2E_VISUAL: visual ? '1' : '', E2E_SLANG_ROUTE: process.env.E2E_SLANG_ROUTE || '',
   // vscode-port: wisp-helper tests
   E2E_FSDB_DIR: process.env.E2E_FSDB_DIR || '', E2E_WISP_HELPER: process.env.E2E_WISP_HELPER || '', E2E_WCZ_TOOLS: process.env.E2E_WCZ_TOOLS || '',
   // vscode-port: fixture format (fsdb | wcz | vcd; default fsdb) and the twins' root (test/e2e/suite/helpers.cjs)
@@ -88,7 +109,7 @@ try {
   console.error('E2E FAIL', e && e.message ? e.message : e);
   process.exitCode = 1;
 } finally {
-  fs.rmSync(userData, { recursive: true, force: true });
+  if (!process.env.E2E_USER_DATA) { fs.rmSync(userData, { recursive: true, force: true }); } // a reused profile (E2E_USER_DATA) stays
 }
 
 async function runUnderPlaywright() {

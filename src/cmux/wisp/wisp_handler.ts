@@ -20,10 +20,11 @@ import { type NetlistItem, createScope, createVar } from '../../extension_core/t
 import type { WaveformFileParser, NetlistSearchResult } from '../../extension_core/document';
 import type { ValuesAtTimeResult } from '../../../packages/vaporview-api/types';
 import { WispHelperProcess, type HelperReply } from './helper_process';
+import { refusalMessage, PLAN_SETTING, PLAN_LIMIT } from './refusal'; // vscode-port
 import { locateHelper, helperLaunch } from './locate';
 import { hostSearchText, useFormats } from './text_search';
 import { relayStreamedWindow, exactBytes } from './stream_relay';
-import { answerComputed, isComputed, WINDOW_ONLY, type ComputedRange } from './computed'; // vscode-port: outsideWrites none
+import { answerComputed, isComputed, WINDOW_ONLY, PointWindowCache, type ComputedRange } from './computed'; // vscode-port: outsideWrites none
 import { NameIndex, cachedIndex, keepIndex } from './name_index';
 import { classifySignalError, signalErrorStatus, computedNoValueText, signalNoteKind } from './signal_errors'; // vscode-port // vscode-port: Search Netlist index
 
@@ -113,19 +114,11 @@ export function decodeTextRecords(raw: Buffer): [number, string][] {
 // the helper cannot tell a damaged file from one it does not support.
 // The page each failed-open tab shows, by uri (viewer_provider sets it; the e2e hook reads it).
 export const failedOpenPages = new Map<string, string>();
-export const PLAN_SETTING = 'vaporview.wisp.planBudgetMB';
+export { PLAN_SETTING } from './refusal';
 // vscode-port: what a request answers once its document closed or reloaded (code 'reloaded': callers drop it)
 export const DOCUMENT_CLOSED = 'document closed';
 export const PREPARING_COMPUTED = '$(sync~spin) Preparing computed signals for this file (once per open)…';
-export const PLAN_LIMIT = /plan:? (byte|text size) limit/i;  // 15.11 "plan byte limit", older "plan: text size limit"
-export function refusalMessage(name: string, error: string, budgetMB: string | undefined): string {
-  if (PLAN_LIMIT.test(error)) {
-    const now = budgetMB ? `now ${budgetMB} MiB` : 'now the helper default';
-    return `${name} was not opened: its read plan is larger than wisp-helper's plan budget. This is a size limit, ` +
-      `not a damaged file. Raise "${PLAN_SETTING}" (${now}, up to 32768) and open the file again. Helper: ${error}`;
-  }
-  return `${name} could not be read: wisp-helper refused it (${error}).`;
-}
+export { PLAN_LIMIT, refusalMessage } from './refusal'; // vscode-port: pure module, unit-tested
 
 export class WispFormatHandler implements WaveformFileParser {
   public netlistSearchable = false;
@@ -521,7 +514,7 @@ export class WispFormatHandler implements WaveformFileParser {
   // with "a computed signal answers window requests only", e.g. design H's 2-driver wire `bus`), learned per file, and
   // the 1-point windows [t, t+1] that answered them (bounded; both cleared on unload).
   private windowOnly = new Set<number>();
-  private pointWindows = new Map<string, Promise<HelperReply>>();
+  private pointWindows = new PointWindowCache(); // vscode-port: only answers are kept (computed.ts)
 
   // e2e only (vaporview.e2e.wispForceWindowed): answer these stored ids through windows as if the helper had refused
   // them, so a test can compare the windowed answers with the helper's own (the oracle for computed rows).
@@ -540,15 +533,7 @@ export class WispFormatHandler implements WaveformFileParser {
     const sig = Array.isArray(q.signals) && q.signals.length === 1 ? q.signals[0] : null;
     if (q.cmd !== 'window' || !sig || Number(q.t1) - Number(q.t0) > 1) {return helper.request(q, o);}
     const key = `${sig.signalId}:${sig.width}:${q.t0}:${q.t1}:${q.buckets}`;
-    let p = this.pointWindows.get(key);
-    if (!p) {
-      const gen = this.generation;
-      p = helper.request(q, o);
-      p.then((r) => { if (r.line.error || gen !== this.generation) {this.pointWindows.delete(key);} }, () => this.pointWindows.delete(key));
-      if (this.pointWindows.size >= 4096) {this.pointWindows.delete(this.pointWindows.keys().next().value as string);}
-      this.pointWindows.set(key, p);
-    }
-    return p;
+    return this.pointWindows.get(key, () => helper.request(q, o), () => this.helper === helper && gen === this.generation);
   }
 
   // vscode-port: one helper request; valueAt / edge / count naming computed ids are answered through windows (computed.ts):
@@ -882,7 +867,7 @@ export class WispFormatHandler implements WaveformFileParser {
     }
     for (const p of missing) {
       const r = await this.resolveMissing(p, time);
-      // vscode-port (0.1.1): when the resolver has no value either (no design: "not in the dump"; a design that cannot
+      // vscode-port: when the resolver has no value either (no design: "not in the dump"; a design that cannot
       // place the name: notComputable/failed), a var the dump lists without values says why in the helper's words (an
       // unknown-mode port copy: "port copy: values not linked yet"), reason notDumped. A resolver reason that explains
       // the design side (dependsOnNoValue, noSingleDriver, cycle, depth, ...) is kept as it is.

@@ -722,8 +722,10 @@ export class VscodeWrapper {
 
   handleMarkerSet(time: number, markerType: number, dragging: boolean) {
     if (dragging) {return;}
+    // vscode-port: only a real time reaches onDidSetMarker (null or NaN passes both range checks)
+    if (typeof time !== 'number' || !Number.isFinite(time)) {return;}
     if (time > viewport.timeStop || time < 0) {return;}
-    this.emitMarkerSetEvent(time, viewport.timeUnit);
+    this.emitMarkerSetEvent(time, viewport.timeUnit, markerType);
   }
 
   handleSignalSelect(rowIdList: RowId[], lastSelected: RowId | null = null) {
@@ -852,11 +854,12 @@ export class VscodeWrapper {
     } as EmitEventMessage);
   }
 
-  emitMarkerSetEvent(time: number, units: string) {
+  emitMarkerSetEvent(time: number, units: string, markerType = 0) {
     const eventData: MarkerSetEvent = {
       uri: viewerState.uri?.toString() || "",
       time: time,
       units: units,
+      markerType: markerType, // vscode-port: listeners that follow the marker skip the alt marker
     };
     vscode.postMessage({
       command: 'emitEvent',

@@ -73,7 +73,7 @@ module.exports = D.suite({
       await vscode.commands.executeCommand('vaporview.e2e.traceReset');
     }
   },
-  'dbg: with no design the stop frame has no source (never the cursor\'s line 1)': async () => {
+  'dbg: with no design the stop frame is the waveform (never the cursor\'s line 1)': async () => {
     await D.start();
     const ed = await vscode.window.showTextDocument(D.SV(), { preview: false });
     ed.selection = new vscode.Selection(0, 0, 0, 0);
@@ -83,7 +83,8 @@ module.exports = D.suite({
     const where = await until(async () => { const w = await D.e2e({ kind: 'stopLocation' }); return w && w.loc !== undefined ? w : null; }, 'stop location answered', 60000);
     assert.strictEqual(where.loc, null, JSON.stringify(where));
     const f = (await D.custom('stackTrace', { threadId: 1 })).stackFrames[0];
-    assert.ok(!f.source, 'no source rather than a cursor line: ' + JSON.stringify(f));
+    // (0.1.1: the waveform, line 1, so VS Code focuses the frame; never the SV file's cursor line)
+    assert.ok(f.source && f.source.path === vscode.Uri.parse(String(vscode.debug.activeDebugSession.configuration.waveform)).fsPath && f.line === 1, 'the waveform, not a cursor line: ' + JSON.stringify(f));
   },
   'dbg: Break When Equals (row) with sized and plain values': async () => {
     await D.start();

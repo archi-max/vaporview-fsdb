@@ -161,9 +161,19 @@
       if (!m || isLocal(name)) { return null; }
       if (m.signals[name]) { return m.signals[name]; }
       const em = /^(.*)\[(-?\d+)\]$/.exec(name);
-      if (em && m.signals[em[1]] && m.signals[em[1]].array) {
+      if (em && m.signals[em[1]] && m.signals[em[1]].array && !m.signals[em[1]].array.dims) {
         const s = m.signals[em[1]];
         return { width: s.array.elemWidth, kind: s.kind, element: { array: em[1], k: Number(em[2]) } };
+      }
+      // vscode-port: an element of a multi-dimensional array, a[i][j] (one index per dimension; the
+      // dump names it so). key: the further indices as the name writes them.
+      const mm = /^([^[]+)((?:\[-?\d+\])+)$/.exec(name);
+      if (mm && m.signals[mm[1]] && m.signals[mm[1]].array && m.signals[mm[1]].array.dims) {
+        const s = m.signals[mm[1]], a = s.array;
+        const ix = [...mm[2].matchAll(/\[(-?\d+)\]/g)].map((x) => Number(x[1]));
+        const ranges = [[a.lo, a.hi], ...a.dims];
+        if (ix.length !== ranges.length || ix.some((k, i) => k < Math.min(...ranges[i]) || k > Math.max(...ranges[i]))) { return null; }
+        return { width: a.leafWidth, kind: s.kind, element: { array: mm[1], k: ix[0], key: ix.slice(1).map((k) => `[${k}]`).join('') } };
       }
       return null;
     }
@@ -172,7 +182,7 @@
     function leafPaths(m, e, out) {
       if (!e) { return out; }
       for (const l of e.leaves) { if (!isLocal(l)) { out.add(absOf(m.path, l)); } }
-      for (const el of e.elems || []) { leafPaths(m, el.index, out); }
+      for (const el of e.elems || []) { leafPaths(m, el.index, out); for (const mo of el.more || []) { leafPaths(m, mo.index, out); } }
       return out;
     }
 
@@ -264,7 +274,7 @@
       if (hasX(idx.value)) {
         ctx.sawXIndex = true;
         // X-propagation's "resolution" read: the merge of every element the index could name.
-        if (ctx.mode === 'xprop') {
+        if (ctx.mode === 'xprop' && !(el.more && el.more.length)) {
           const known = idx.value.a & ~idx.value.b;
           let merged = null, count = 0;
           for (let k = el.lo; k <= el.hi && count <= MAX_RESOLUTION; k++) {
@@ -284,12 +294,18 @@
       }
       const k = Number(idx.value.a);
       if (k < el.lo || k > el.hi) { return { value: allX(el.width), src: 'outOfRange', k }; }
-      const p = absOf(ctx.m.path, el.array) + `[${k}]`;
+      // (a multi-dimensional element: its further indices, each in its dimension's range)
+      const more = (el.more || []).map((mo) => evalExpr(mo.index, ctx));
+      if (more.some((x) => hasX(x.value))) { ctx.sawXIndex = true; return { value: allX(el.width), src: 'xIndex', index: idx, more }; }
+      const ks = more.map((x) => Number(x.value.a));
+      if (ks.some((kk, i) => kk < Math.min(el.more[i].lo, el.more[i].hi) || kk > Math.max(el.more[i].lo, el.more[i].hi))) { return { value: allX(el.width), src: 'outOfRange', k, more }; }
+      const key = ks.map((kk) => `[${kk}]`).join('');
+      const p = absOf(ctx.m.path, el.array) + `[${k}]` + key;
       ctx.elemsRead.add(p);
-      if (!ctx.vals.has(p)) { ctx.needElems.add(p); return { value: allX(el.width), src: 'notFetched', path: p, k, index: idx }; }
+      if (!ctx.vals.has(p)) { ctx.needElems.add(p); return { value: allX(el.width), src: 'notFetched', path: p, k, key, index: idx, more }; }
       const v = ctx.vals.get(p);
-      if (v === undefined) { ctx.missing.add(p); return { value: allX(el.width), src: 'elemNotDumped', path: p, k, index: idx }; }
-      return { value: v, src: 'element', path: p, k, index: idx };
+      if (v === undefined) { ctx.missing.add(p); return { value: allX(el.width), src: 'elemNotDumped', path: p, k, key, index: idx, more }; }
+      return { value: v, src: 'element', path: p, k, key, index: idx, more };
     }
 
     // ---- statements ----
@@ -301,12 +317,14 @@
       for (const p of leafPaths(ctx.m, e, new Set())) { if (ctx.vals.has(p) && ctx.vals.get(p) === undefined) { out.push(p); } }
       return out;
     }
+    // The unrolled loops' variables where a statement runs ({ '$local:i': 1 }), or undefined outside loops.
+    const iterOf = (ctx) => (ctx.loopVars && ctx.loopVars.size ? Object.fromEntries(ctx.loopVars) : undefined);
     function newCtx(m, vals, mode) {
       return { m, vals, mode: mode || 'optimistic', locals: new Map(), blocking: new Map(), writes: new Map(), decisions: [],
-        reasons: [], missing: new Set(), carried: new Set(), needElems: new Set(), elemsRead: new Set(), statements: 0, path: [], opaque: [], ran: new Set() };
+        reasons: [], missing: new Set(), carried: new Set(), needElems: new Set(), elemsRead: new Set(), statements: 0, path: [], opaque: [], ran: new Set(), loopVars: new Map() };
     }
     function fork(ctx) {
-      return Object.assign({}, ctx, { locals: new Map(ctx.locals), blocking: new Map(ctx.blocking), writes: new Map([...ctx.writes].map(([k, v]) => [k, v.slice()])), decisions: ctx.decisions.slice(), path: ctx.path.slice() });
+      return Object.assign({}, ctx, { locals: new Map(ctx.locals), blocking: new Map(ctx.blocking), writes: new Map([...ctx.writes].map(([k, v]) => [k, v.slice()])), decisions: ctx.decisions.slice(), path: ctx.path.slice(), loopVars: new Map(ctx.loopVars || []) });
     }
 
     function widthOfTarget(ctx, name) {
@@ -348,6 +366,12 @@
         // An x index writes nothing (as VCS does).
         if (hasX(idx)) { ctx.decisions.push({ kind: 'xWriteIndex', stmt: s, value: idx }); return; }
         target = name + `[${Number(idx.a)}]`;
+        // (a multi-dimensional element a[i][j]: the further indices name it)
+        for (const mo of lhs.more || []) {
+          const v2 = evalExpr(mo.index, ctx).value;
+          if (hasX(v2)) { ctx.decisions.push({ kind: 'xWriteIndex', stmt: s, value: v2 }); return; }
+          target += `[${Number(v2.a)}]`;
+        }
       }
       if (lhs.off) {
         const off = evalExpr(lhs.off, ctx).value;
@@ -355,7 +379,7 @@
         lsb = Number(off.a);
       }
       const width = lhs.width || value.w;
-      const rec = { stmt: s, lhs, target, lsb, width, value: fit(value, width), decisions: ctx.decisions.slice(), path: ctx.path.slice(), ctx: null };
+      const rec = { stmt: s, lhs, target, lsb, width, value: fit(value, width), decisions: ctx.decisions.slice(), path: ctx.path.slice(), ctx: null, iter: iterOf(ctx) };
       rec.ctx = { m: ctx.m, vals: ctx.vals, locals: new Map(ctx.locals), blocking: new Map(ctx.blocking) };
       if (isLocal(target)) {
         const old = ctx.locals.get(target);
@@ -395,6 +419,8 @@
           const w = lhs.concat ? lhs.width : (lhs.width || widthOfTarget(ctx, lhs.name) || s.rhs.width || 1);
           const v = evalExpr(s.rhs, ctx, w).value;
           write(ctx, s, lhs, v);
+          // (an unrolled loop's iteration: its variable's value, for the decisions and writes that follow)
+          if (s.loop && lhs.name && !hasX(v)) { if (!ctx.loopVars) { ctx.loopVars = new Map(); } ctx.loopVars.set(lhs.name, Number(v.a)); }
           // What the functions its right side calls write (the model's "writes").
           ranWrites(s, ctx);
           return;
@@ -405,7 +431,7 @@
           const c = evalExpr(s.c, ctx).value;
           const t = X.truthy(c);
           const unknown = !t && hasX(c);
-          const d = { kind: 'if', stmt: s, value: c, taken: t ? 'then' : 'else', xCond: unknown };
+          const d = { kind: 'if', stmt: s, value: c, taken: t ? 'then' : 'else', xCond: unknown , iter: iterOf(ctx) };
           if (unknown) { const nv = noValueLeaves(ctx, s.c); if (nv.length) { d.noValue = nv; } }
           if (unknown && ctx.mode === 'xprop') {
             d.taken = 'merge';
@@ -428,7 +454,7 @@
           for (let i = 0; i < s.items.length && hit < 0; i++) {
             if (matches[i].some((v) => caseMatch(sel, v, s.cond))) { hit = i; }
           }
-          const d = { kind: 'case', stmt: s, value: sel, taken: hit >= 0 ? hit : 'default', xCond: hasX(sel) };
+          const d = { kind: 'case', stmt: s, value: sel, taken: hit >= 0 ? hit : 'default', xCond: hasX(sel) , iter: iterOf(ctx) };
           if (d.xCond) { const nv = noValueLeaves(ctx, s.e); if (nv.length) { d.noValue = nv; } }
           if (d.xCond && ctx.mode === 'xprop' && s.cond === 'Normal') {
             // Every item that could match an x selector, and the default.
@@ -516,7 +542,7 @@
     function lvalReads(m, lhs, out) {
       if (!lhs) { return; }
       if (lhs.concat) { lhs.concat.forEach((x) => lvalReads(m, x, out)); return; }
-      if (lhs.elem) { leafPaths(m, lhs.elem, out); }
+      if (lhs.elem) { leafPaths(m, lhs.elem, out); (lhs.more || []).forEach((mo) => leafPaths(m, mo.index, out)); }
       if (lhs.off) { leafPaths(m, lhs.off, out); }
       // A partial write keeps the other bits: the target's own value is read too.
       if (lhs.name && !isLocal(lhs.name) && (lhs.lsb !== undefined || lhs.off)) { out.add(absOf(m.path, lhs.name)); }
@@ -617,7 +643,7 @@
       const lhsReads = (lhs, A) => {
         if (!lhs) { return; }
         if (lhs.concat) { lhs.concat.forEach((x) => lhsReads(x, A)); return; }
-        readsOf(lhs.elem, A); readsOf(lhs.off, A);
+        readsOf(lhs.elem, A); readsOf(lhs.off, A); (lhs.more || []).forEach((mo) => readsOf(mo.index, A));
         if (lhs.name) { note(lhs.name); }
         // (a part write keeps the other bits: a read of them)
         if (lhs.name && isLocal(lhs.name) && (lhs.elem || lhs.off || lhs.lsb !== undefined) && !A.has(lhs.name)) { carry.add(lhs.name); }
@@ -697,20 +723,37 @@
     // A read of a temp written earlier in the same run (a local, or a variable written blocking) also
     // lists what that write read: the temp's dumped value is not what was read (a block may end with
     // tmp = 'bx), so following the temp alone would go astray. `through` names the temp.
-    function faninOf(m, e, reads, time, role, out, seen) {
+    // `_Lk_[_Lj_ +: w]` with _Lj_ an unrolled loop's variable: the element that iteration read (c[1]).
+    function loopElement(m, e, leaf, locals) {
+      if (!locals || typeof e.text !== 'string') { return null; }
+      const mm = new RegExp('_L' + leaf + '_\\[_L(\\d+)_ \\+: (\\d+)\\]').exec(e.text);
+      if (!mm) { return null; }
+      const ix = e.leaves[Number(mm[1])], w = Number(mm[2]);
+      const l = ix && isLocal(ix) ? locals.get(ix) : null;
+      if (!l || hasX(l.value)) { return null; }
+      const off = Number(l.value.a);
+      const sig = signalOf(m, e.leaves[leaf]);
+      if (!sig || sig.msb === undefined || sig.lsb === undefined || sig.msb < sig.lsb) { return null; }
+      const idx = off + sig.lsb;
+      return { off, w, label: w === 1 ? `[${idx}]` : `[${idx + w - 1}:${idx}]` };
+    }
+    function faninOf(m, e, reads, time, role, out, seen, locals) {
       for (const r of reads) {
         if (r.src === 'opaque') { continue; }
         const entry = { role, time };
+        const el0 = r.leaf !== undefined && r.src === 'signal' ? loopElement(m, e, r.leaf, locals) : null;
         if (r.leaf !== undefined) {
-          entry.name = r.name;
+          entry.name = el0 ? r.name + el0.label : r.name;
           entry.locs = (e.leafLocs && e.leafLocs[r.leaf] || []).map((l) => locOf(m, l)).filter(Boolean);
         } else if (r.elem !== undefined) {
-          entry.name = r.k !== undefined ? `${r.name}[${r.k}]` : r.name;
+          entry.name = r.k !== undefined ? `${r.name}[${r.k}]${r.key || ''}` : r.name;
           const el = e.elems[r.elem];
           if (el && el.index) { faninOf(m, el.index, r.index ? r.index.reads : [], time, 'index', out); }
+          (el && el.more || []).forEach((mo, i) => faninOf(m, mo.index, r.more && r.more[i] ? r.more[i].reads : [], time, 'index', out));
         }
-        entry.value = shown(r.value);
-        entry.width = r.value.w;
+        entry.value = shown(el0 ? slice(r.value, el0.off, el0.w) : r.value);
+        entry.width = el0 ? el0.w : r.value.w;
+        if (el0) { entry.element = el0.label; }
         if (r.src === 'local') { entry.local = true; entry.name = r.name.slice(7); if (r.write) { entry.via = { src: r.write.stmt.src, loc: locOf(m, r.write.stmt.loc) }; } }
         else if (r.src === 'blocking') { entry.path = r.path; entry.blocking = true; if (r.write) { entry.via = { src: r.write.stmt && r.write.stmt.src, loc: r.write.stmt && locOf(m, r.write.stmt.loc) }; } }
         else if (r.path) { entry.path = r.path; }
@@ -967,10 +1010,14 @@
       return 1;
     }
 
+    const APPROXIMATE = ['opaque', 'limits', 'evaluator', 'statement', 'delay', 'lvalue', 'budget', 'notDumped', 'testbench', 'xprop', 'race', 'targetNotDumped', 'noActivation', 'sinceUnknown', 'force', 'writeNotFound', 'rewrites', 'staticLocal', 'notRecorded'];
     function trustOf(step) {
+      // valueTrust: the same, leaving out what only says the target itself is not in the dump (no
+      // value to check it against, no last change): whether its value follows exactly from the dump's inputs.
+      const approx = (skip) => step.reasons.some((r) => (r.code === 'multiDriven' && r.consistent > 1) || (APPROXIMATE.includes(r.code) && !skip.includes(r.code)));
+      step.valueTrust = step.consistent === false ? 'inconsistent' : approx(['targetNotDumped', 'sinceUnknown']) ? 'approximate' : step.computed ? 'computed' : 'exact';
       if (step.consistent === false) { return 'inconsistent'; }
-      const approximate = step.reasons.some((r) => (r.code === 'multiDriven' && r.consistent > 1) || ['opaque', 'limits', 'evaluator', 'statement', 'delay', 'lvalue', 'budget', 'notDumped', 'testbench', 'xprop', 'race', 'targetNotDumped', 'noActivation', 'sinceUnknown', 'force', 'writeNotFound', 'rewrites', 'staticLocal', 'notRecorded'].includes(r.code));
-      if (approximate) { return 'approximate'; }
+      if (approx([])) { return 'approximate'; }
       return step.computed ? 'computed' : 'exact';
     }
 
@@ -1034,7 +1081,11 @@
 
     function driverSummary(m, d) {
       if (d.type === 'assign') { return { kind: 'assign', src: d.a.src, loc: locOf(m, d.a.loc) }; }
-      if (d.type === 'proc') { return { kind: 'proc', procKind: d.p.kind, src: d.p.body.src, loc: locOf(m, d.p.loc) }; }
+      // (comb: always_comb or always @*, re-run whenever an input changes: its value at a time follows from its inputs then)
+      if (d.type === 'proc') {
+        const comb = d.p.kind === 'AlwaysComb' || (d.p.kind === 'Always' && (d.p.events || []).length > 0 && d.p.events.every((e) => e.kind === 'ImplicitEvent'));
+        return Object.assign({ kind: 'proc', procKind: d.p.kind, src: d.p.body.src, loc: locOf(m, d.p.loc) }, comb ? { comb: true } : {});
+      }
       // (an input port's connection is the parent's text, evaluated there: `from`)
       if (d.type === 'portIn') { return { kind: 'portIn', port: d.port.name, instance: m.path, from: m.parent, src: connText(d.port.conn), loc: locOf(m, d.port.loc) }; }
       return { kind: 'portOut', port: d.port.name, instance: d.child.path, src: connText(d.port.conn), loc: locOf(m, d.port.loc) };
@@ -1213,7 +1264,7 @@
       const lhsSrc = (lhs, e) => {
         if (!lhs) { return; }
         if (lhs.concat) { lhs.concat.forEach((x) => lhsSrc(x, e)); return; }
-        if (lhs.name) { addSrc(lhs.name, e); if (lhs.elem) { addSrc(lhs.name, lhs.elem); } if (lhs.off) { addSrc(lhs.name, lhs.off); } }
+        if (lhs.name) { addSrc(lhs.name, e); if (lhs.elem) { addSrc(lhs.name, lhs.elem); (lhs.more || []).forEach((mo) => addSrc(lhs.name, mo.index)); } if (lhs.off) { addSrc(lhs.name, lhs.off); } }
       };
       const collect = (x) => {
         if (!x) { return; }
@@ -1265,7 +1316,7 @@
     function writeIndexReads(lhs, reads) {
       if (!lhs) { return; }
       if (lhs.concat) { lhs.concat.forEach((x) => writeIndexReads(x, reads)); return; }
-      if (lhs.elem) { reads(lhs.elem); }
+      if (lhs.elem) { reads(lhs.elem); (lhs.more || []).forEach((mo) => reads(mo.index)); }
       if (lhs.off) { reads(lhs.off); }
     }
     const rewriteMemo = new Map();
@@ -1389,7 +1440,7 @@
     async function runProcDriver(m, p, name, sig, t, now, since, o, r) {
       const s = sig;
       // An outside writer's target is already an $abs: path.
-      const target = s.element && !name.startsWith('$abs:') ? `${s.element.array}[${s.element.k}]` : name;
+      const target = s.element && !name.startsWith('$abs:') ? `${s.element.array}[${s.element.k}]${s.element.key || ''}` : name;
       const targetPath = absOf(m.path, target);
       r.procKind = p.kind;
       let sample = t;
@@ -1542,7 +1593,26 @@
         }
       }
       ctx.reasons.forEach((x) => r.reasons.push(x));
-      r.decisions = decisionsOut(m, pick ? pick.decisions : ctx.decisions);
+      // In an unrolled loop, the decisions of the iteration that wrote (i = 1), not every earlier
+      // iteration's: those are counted (earlierIterations), never listed one by one.
+      const ofIter = (ds) => {
+        const it = pick && pick.iter;
+        if (!it) { return { keep: ds, earlier: 0 }; }
+        const dropped = new Set();
+        const keep = ds.filter((d) => {
+          if (!d.iter) { return true; }
+          const same = Object.entries(d.iter).every(([k, v]) => it[k] === v);
+          if (!same) { dropped.add(JSON.stringify(d.iter)); }
+          return same;
+        });
+        return { keep, earlier: dropped.size };
+      };
+      const mine = ofIter(pick ? pick.decisions : ctx.decisions);
+      r.decisions = decisionsOut(m, mine.keep);
+      if (pick && pick.iter) {
+        r.iteration = Object.entries(pick.iter).map(([k, v]) => ({ name: isLocal(k) ? k.slice(7) : k, value: v }));
+        if (mine.earlier) { r.earlierIterations = mine.earlier; }
+      }
       r.fanin = [];
       if (r.activation && r.activation.trigger) {
         const tp = r.activation.trigger.path;
@@ -1559,10 +1629,11 @@
       const sameRun = pick && before.every((d, i) => ctx.decisions[i] === d);
       const after = sameRun ? ctx.decisions.slice(before.length).filter((dd) => (dd.kind === 'if' || dd.kind === 'case') && stmtWrites(dd.stmt, wname)) : [];
       const condCtx = { m, vals: ctx.vals, locals: new Map(), blocking: new Map() };
-      for (const dd of before.concat(after)) {
+      const loopLocals = pick && pick.iter && pick.ctx ? pick.ctx.locals : null;
+      for (const dd of mine.keep.concat(after)) {
         if (dd.kind !== 'if' && dd.kind !== 'case') { continue; }
         const e = dd.kind === 'if' ? dd.stmt.c : dd.stmt.e;
-        faninOf(m, e, readsOf(e, condCtx), r.sample, 'control', r.fanin);
+        faninOf(m, e, readsOf(e, condCtx), r.sample, 'control', r.fanin, undefined, loopLocals);
         if (dd.kind === 'case') {
           const upto = typeof dd.taken === 'number' ? dd.taken + 1 : dd.stmt.items.length;
           dd.stmt.items.slice(0, upto).forEach((it) => (it.m || []).forEach((x) => faninOf(m, x, readsOf(x, condCtx), r.sample, 'control', r.fanin)));
@@ -1592,13 +1663,28 @@
       } else {
         r.stmt = { src: pick.stmt.src, loc: locOf(m, pick.stmt.loc), rhs: pick.stmt.rhs.src, rhsLoc: locOf(m, pick.stmt.rhs.loc), nb: !!pick.stmt.nb };
         const reads = readsOf(pick.stmt.rhs, pick.ctx, pick.lhs && pick.lhs.concat ? pick.lhs.width : pick.width);
-        faninOf(m, pick.stmt.rhs, reads, r.sample, 'data', r.fanin);
+        faninOf(m, pick.stmt.rhs, reads, r.sample, 'data', r.fanin, undefined, pick.iter ? pick.ctx.locals : null);
         if (r.fanin.limited) { r.reasons.push({ code: 'limits', why: 'temps' }); }
-        if (pick.lhs && pick.lhs.elem) { faninOf(m, pick.lhs.elem, readsOf(pick.lhs.elem, pick.ctx), r.sample, 'index', r.fanin); }
+        if (pick.lhs && pick.lhs.elem) { faninOf(m, pick.lhs.elem, readsOf(pick.lhs.elem, pick.ctx), r.sample, 'index', r.fanin); (pick.lhs.more || []).forEach((mo) => faninOf(m, mo.index, readsOf(mo.index, pick.ctx), r.sample, 'index', r.fanin)); }
         if (reads.some((x) => x.src === 'local' || x.src === 'blocking')) { r.computed = true; }
+      }
+      // (an unrolled loop's variable is the iteration, shown as such, not an input)
+      if (pick.iter) {
+        const kept = r.fanin.filter((f) => !(f.local && Object.prototype.hasOwnProperty.call(pick.iter, '$local:' + f.name)));
+        r.fanin.length = 0; kept.forEach((f) => r.fanin.push(f));
       }
       r.predicted = shown(pick.value);
       r.bits = { lsb: pick.lsb, width: pick.width };
+      // The whole value the run leaves in the target, when its blocking writes cover every bit
+      // (wdata_aligned = '0; wdata_aligned[7:0] = wdata_i;): what an always_comb drives, for reading a port wired from it.
+      const fin = ctx.blocking.get(targetPath);
+      const recs = ctx.writes.get(targetPath) || [];
+      const tw = sig.width;
+      if (fin && tw && recs.every((w) => !w.stmt || !w.stmt.nb)) {
+        const cover = new Array(tw).fill(false);
+        for (const w of recs) { const lo = w.lsb || 0; for (let k = lo; k < Math.min(tw, lo + (w.width || tw)); k++) { cover[k] = true; } }
+        if (cover.every(Boolean)) { r.final = shown(fin.value); }
+      }
       r.consistent = consistent;
       r.path = (pick.path || []).map((x) => ({ loc: locOf(m, x.stmt.loc), branch: x.branch }));
       // A plain `always @*` does not run at time 0 (always_comb does): x since the start
@@ -1639,17 +1725,22 @@
     // Whether expression e (in m) reads the signal at `sig`: 'yes', 'maybe' (it reads the array
     // `sig` is an element of, at an index the model doesn't fix), or ''. An element select of an
     // unpacked array (`elems`: mem[i]) reads the array: 'yes' for the array, 'maybe' for an element.
-    function readsSig(m, e, sig) {
+    function readsSig(m, e, sig, target) {
       if (!e) { return ''; }
       let found = '';
-      for (const l of e.leaves || []) {
+      // (a leaf the text does not use is not read: a dynamic target select's offset carries its
+      // target among its leaves, v in v[i] = ...)
+      const text = typeof e.text === 'string' ? e.text : null;
+      for (const [k, l] of (e.leaves || []).entries()) {
         if (isLocal(l)) { continue; }
+        if (text !== null && !text.includes('_L' + k + '_')) { continue; }
         const p = absOf(m.path, l);
         if (p === sig) { return 'yes'; }
         if (sig.startsWith(p + '[')) { found = 'maybe'; }
       }
       for (const el of e.elems || []) {
-        if (el.array && !isLocal(el.array)) {
+        // (a target select's own array, mem in mem[widx][8*b +: 8] <=, is written, not read)
+        if (el.array && !isLocal(el.array) && el.array !== target) {
           const a = absOf(m.path, el.array);
           if (a === sig) { return 'yes'; }
           if (sig.startsWith(a + '[')) { found = 'maybe'; }
@@ -1670,7 +1761,7 @@
     function lvalIndexReads(m, lhs, sig) {
       if (!lhs) { return ''; }
       if (lhs.concat) { return lhs.concat.map((x) => lvalIndexReads(m, x, sig)).find(Boolean) || ''; }
-      return readsSig(m, lhs.elem, sig) || readsSig(m, lhs.off, sig);
+      return readsSig(m, lhs.elem, sig, lhs.name) || (lhs.more || []).map((mo) => readsSig(m, mo.index, sig, lhs.name)).find(Boolean) || readsSig(m, lhs.off, sig, lhs.name);
     }
     // Everything a statement may write (its targets when a condition or an event reads the signal).
     function writtenBy(m, st, out) {
@@ -1722,7 +1813,14 @@
     function loadsIn(m, sig, out, limits) {
       const entry = (o, l) => Object.assign({ instance: m.path, loc: locOf(m, l) }, o);
       let ref = {};
-      const push = (o, l, how) => { const e = entry(o, l); if (how === 'maybe') { e.maybe = true; } loadRefs.set(e, Object.assign({ m }, ref)); out.push(e); };
+      // (an unrolled loop's statement is listed once, not once per iteration)
+      const seen = new Set();
+      const push = (o, l, how) => {
+        const e = entry(o, l); if (how === 'maybe') { e.maybe = true; }
+        const key = JSON.stringify([e.kind, e.role, e.src, e.loc, e.maybe || false]);
+        if (seen.has(key)) { return; }
+        seen.add(key); loadRefs.set(e, Object.assign({ m }, ref)); out.push(e);
+      };
       for (const a of m.assigns) {
         ref = { a, e: a.rhs };
         const r = readsSig(m, a.rhs, sig);
@@ -2417,7 +2515,10 @@
         return driversOf(m, w.name).map((d) => {
           const sum = driverSummary(m, d);
           if (d.type !== 'proc') { return sum; }
-          const ws = writeStmts(d.p.body, wname, [], true).map((x) => ({ src: x.src, loc: locOf(m, x.loc) }));
+          // (an unrolled for loop repeats its statements per iteration: one entry per source statement)
+          const seen = new Set();
+          const ws = writeStmts(d.p.body, wname, [], true).map((x) => ({ src: x.src, loc: locOf(m, x.loc) }))
+            .filter((x) => { const k = JSON.stringify(x); if (seen.has(k)) { return false; } seen.add(k); return true; });
           return Object.assign(sum, { writes: ws });
         });
       } };

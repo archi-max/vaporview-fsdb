@@ -1,0 +1,88 @@
+$version
+	Icarus Verilog
+$end
+$timescale
+	1s
+$end
+$scope module tb_s $end
+$var reg 1 ! bank_be $end
+$var reg 8 " bank_wdata [7:0] $end
+$scope module u_mid $end
+$var wire 1 ! be_i $end
+$var wire 8 # wdata_i [7:0] $end
+$var reg 2 $ be_aligned [1:0] $end
+$var reg 16 % part [15:0] $end
+$var reg 8 & scr [7:0] $end
+$var reg 16 ' wdata_aligned [15:0] $end
+$scope begin gen_cut[0] $end
+$scope module u_leaf $end
+$var wire 1 ) be_i $end
+$var wire 8 * fn_i [7:0] $end
+$var wire 8 + wdata_i [7:0] $end
+$var wire 8 , q_o [7:0] $end
+$upscope $end
+$upscope $end
+$scope begin gen_cut[1] $end
+$scope module u_leaf $end
+$var wire 1 . be_i $end
+$var wire 8 / fn_i [7:0] $end
+$var wire 8 0 wdata_i [7:0] $end
+$var wire 8 1 q_o [7:0] $end
+$upscope $end
+$upscope $end
+$scope begin p_align $end
+$upscope $end
+$scope begin p_part $end
+$upscope $end
+$upscope $end
+$upscope $end
+$enddefinitions $end
+$dumpall
+$end
+#0
+$dumpvars
+b0 1
+b0 0
+b0 /
+0.
+b0 ,
+b0 +
+b0 *
+0)
+b0 '
+b0 &
+bx00000000 %
+b0 $
+b0 #
+b0 "
+0!
+$end
+#10
+1)
+b1011010 +
+b1011010 ,
+b1011010 1
+b1 $
+b1011010 '
+b1111111101011010 %
+b1011010 &
+b1011010 *
+b1011010 /
+1!
+b1011010 "
+b1011010 #
+#20
+b111100 ,
+0)
+b111100 +
+b111100 1
+b0 $
+b111100 '
+b1111111100111100 %
+b111100 &
+b111100 *
+b111100 /
+0!
+b111100 "
+b111100 #
+#30

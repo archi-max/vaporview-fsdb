@@ -29,9 +29,13 @@ constexpr bool pool_old_cut = false;
 // last template's parsed end. Default off: the table is read from the last template's end, as before.
 inline bool tuples_end = false;
 #ifdef WCZ_DERIVE_TEST_REDS
-inline int tuples_red = 0;   // planted reds (test builds only): 1 = table start 4 bytes late (phase), 2 = append a quad with a duplicate key
+inline int tuples_red = 0;   // planted reds (test builds only): 1 = table start 4 bytes late (phase), 2 = append a quad with a duplicate key,
+                             // 3 = append a duplicate-key quad for each of the last 100 quads
+inline int tuples_guard_red = 0;   // planted guard removals (test builds only): bit 0 = a key listed twice keeps its first
+                                   // quad; bit 1 = quads are not checked (well formed, instances in the stored tables)
 #else
 constexpr int tuples_red = 0;
+constexpr int tuples_guard_red = 0;
 #endif
 using Bytes = std::vector<uint8_t>;
 
@@ -150,11 +154,11 @@ inline std::string tuple_span(const uint8_t *raw, size_t len, size_t h0, const s
 // --tuples-end: read the quads of [T0, SL). Every quad must be well formed (every word below 2^28; a key on instance 0 names a
 // handle, NV <= local < NV + K; a target on instance 0 names a value below NV + K), else no quad is read.
 inline std::string tuple_quads(const uint8_t *s, size_t SL, size_t T0, uint32_t NV, uint32_t K, std::vector<std::array<uint32_t, 4>> &out) {
-  out.clear(); if (T0 > SL || (SL - T0) % 16) return "tuple table is not whole 16-byte entries";
+  out.clear(); if (T0 > SL || ((SL - T0) % 16 && !(tuples_guard_red & 2))) return "tuple table is not whole 16-byte entries";
   const uint64_t VM = (uint64_t)NV + K;
-  for (size_t q = T0; q < SL; q += 16) {
+  for (size_t q = T0; q + 16 <= SL; q += 16) {
     uint32_t a = u32(s + q), b = u32(s + q + 4), c = u32(s + q + 8), d = u32(s + q + 12);
-    if (((a | b | c | d) >> 28) || (a == 0 && !(b >= NV && b < VM)) || (c == 0 && d >= VM)) { out.clear(); return "tuple entry at stream offset " + std::to_string(q) + " is not well formed"; }
+    if (!(tuples_guard_red & 2) && (((a | b | c | d) >> 28) || (a == 0 && !(b >= NV && b < VM)) || (c == 0 && d >= VM))) { out.clear(); return "tuple entry at stream offset " + std::to_string(q) + " is not well formed"; }
     out.push_back({a, b, c, d});
   }
   return "";
@@ -183,12 +187,15 @@ inline Block read(const uint8_t *raw, size_t len) {
   R.t0 = trecs(chunks[0]); R.t1 = trecs(chunks[1]); R.nchunks = chunks.size();
   if (chunks.size() > 2) { try { R.t2 = trecs(chunks[2]); } catch (const std::exception &) { R.t2.clear(); } }
   // ---- derivation streams
-  if (p538 + 8 > len || memcmp(raw + p538, "!Ce\x87", 4)) throw std::runtime_error("derivation block magic");
-  uint32_t vl = u32(raw + p538 + 4); { const char *v = (const char *)raw + p538 + 8; R.ver.assign(v, strnlen(v, vl)); }
+  if (p538 > len || len - p538 < 8 || memcmp(raw + p538, "!Ce\x87", 4)) throw std::runtime_error("derivation block magic");
+  uint32_t vl = u32(raw + p538 + 4);
+  if (vl > len - p538 - 8) throw std::runtime_error("derivation block version length past the end of the file");
+  { const char *v = (const char *)raw + p538 + 8; R.ver.assign(v, strnlen(v, vl)); }
   std::vector<Bytes> outs; std::vector<size_t> fpos; size_t i = p538 + 8 + vl;   // fpos: file position of each frame's length word
   while (outs.size() < 2) {
     size_t j = i; Bytes o; size_t c = 0;
     for (;;) {
+      if (j >= len) throw std::runtime_error("no framed zlib stream");
       const uint8_t *f = (const uint8_t *)memmem(raw + j, len - j, "\x78\x01", 2); if (!f) throw std::runtime_error("no framed zlib stream");
       j = f - raw; if (j < 4) throw std::runtime_error("no framed zlib stream");
       c = inflate_at(raw, len, j, o); if (c && u32(raw + j - 4) == c) break; j++;
@@ -201,6 +208,7 @@ inline Block read(const uint8_t *raw, size_t len) {
   }
   R.z0 = outs[0]; for (size_t k = 1; k < outs.size(); k++) R.S.insert(R.S.end(), outs[k].begin(), outs[k].end());
   const Bytes &S = R.S; const uint8_t *s = S.data(); const size_t SL = S.size();
+  if (SL < 8) throw std::runtime_error("derivation stream too short");
   R.NV = u32(s); R.K = u32(s + 4); const uint64_t VM = (uint64_t)R.NV + R.K;
   size_t bc = SL; { const uint8_t *f = (const uint8_t *)memmem(s, SL, "bcid", 4); if (f) bc = f - s; }
   const std::string TXT(S.begin() + bc, S.end());
@@ -298,7 +306,8 @@ inline Block read(const uint8_t *raw, size_t len) {
     for (size_t k = 1; k < outs.size(); k++) { frames.push_back({fpos[k], base}); base += outs[k].size(); }
     size_t T0 = 0, TL = 0; R.tuples_why = tuple_span(raw, len, p538 + 8 + vl, frames, SL, T0, TL);
     if (R.tuples_why.empty()) { if (tuples_red == 1) T0 += 4; R.tuples_why = tuple_quads(s, SL, T0, R.NV, R.K, R.tuples); }
-    if (R.tuples_why.empty()) { R.tuples_gap = T0 >= tail ? T0 - tail : 0; if (tuples_red == 2 && !R.tuples.empty()) { auto q = R.tuples.back(); q[3] ^= 1; R.tuples.push_back(q); } }
+    if (R.tuples_why.empty()) { R.tuples_gap = T0 >= tail ? T0 - tail : 0; if (tuples_red == 2 && !R.tuples.empty()) { auto q = R.tuples.back(); q[3] ^= 1; R.tuples.push_back(q); }
+      if (tuples_red == 3) { const size_t n = R.tuples.size(), k0 = n > 100 ? n - 100 : 0; for (size_t k = k0; k < n; k++) { auto q = R.tuples[k]; q[3] ^= 1; R.tuples.push_back(q); } } }
     else R.tuples.clear();
   }
   // ---- constant section in stream 0 (corrected layout): u32 176, N,

@@ -7,6 +7,7 @@
 #   4. dev-only files: tests, tools, sources, source maps, CI configs;
 #   5. a native program in bin/ that needs more than libc (NEEDED other than libc/libm/libpthread/libdl/ld-linux),
 #      or a glibc symbol version above the floor (CHECK_GLIBC_MAX, default 2.17); needs objdump or llvm-objdump.
+#   8. a missing runtime file (bundle, webview codicons, wellen wasm, notices);
 #   7. a missing or stale prebuilt trace sidecar (sv-model) for linux-x64 / darwin-arm64 / darwin-x64 (see below).
 # Prints the VSIX size and file list. Exit 0 = PASS.
 # Usage: tools/check-vsix.sh <file.vsix> [more.vsix ...]
@@ -43,6 +44,8 @@ for VSIX in "$@"; do
     p=${f#extension/}
     case "$p" in node_modules/@vscode/codicons/*) continue ;; esac
     echo "$p" | grep -qE "$DEVFILES" && bad "dev/internal file: $f"
+    # vscode-port: the repository's internal/ notes (FSDB format) never ship
+    case "$p" in internal/*) bad "internal notes file: $f" ;; esac
     case "$p" in node_modules/*) bad "unbundled node_modules file: $f" ;; esac
   done <<< "$LIST"
   # 3. internal names in contents (text and binary): grep -a over every file, then strings for a short context
@@ -53,6 +56,11 @@ for VSIX in "$@"; do
     # vendor words are allowed in text that explains the Verdi features and the FSDB setting descriptions, not in binaries
     if [ -n "$hit" ] && file "$W/$f" | grep -qE 'ELF|Mach-O|PE32'; then bad "vendor name inside binary $f: $hit"; fi
   done <<< "$LIST"
+  # 8. runtime files the extension loads from the VSIX (the webview's codicons come from node_modules: vsce must not
+  #    run with --no-dependencies, which drops them)
+  for need in extension/dist/extension.js extension/node_modules/@vscode/codicons/dist/codicon.css extension/node_modules/@vscode/codicons/dist/codicon.ttf extension/target/wasm32-unknown-unknown/release/filehandler.wasm extension/THIRD-PARTY-NOTICES.txt; do
+    [ -s "$W/$need" ] || bad "missing runtime file $need"
+  done
   # 6. the wellen wasm is the reproducible build of a pinned build host (tools/wellen/wasm-pin.sh --all; the VSIX may
   #    have been built on another host than the one checking it)
   PINS=$(bash "$(dirname "$0")/wellen/wasm-pin.sh" --all 2>/dev/null)

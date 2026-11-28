@@ -59,12 +59,13 @@ try {
     extensionDevelopmentPath: stub,
     extensionTestsPath: path.join(root, 'test/e2e/suite/index.cjs'),
     // vscode-port: E2E_WORKSPACE=<dir under test/e2e/fixtures, or an absolute path> opens that folder (link-profiles)
-    launchArgs: [path.resolve(root, 'test/e2e/fixtures', process.env.E2E_WORKSPACE || ''), `--extensions-dir=${extDir}`, '--disable-gpu', '--disable-workspace-trust',
+    // vscode-port: E2E_OPEN_FILES as in run.mjs (cold-open)
+    launchArgs: [path.resolve(root, 'test/e2e/fixtures', process.env.E2E_WORKSPACE || ''), ...(process.env.E2E_OPEN_FILES || '').split(',').filter(Boolean), `--extensions-dir=${extDir}`, '--disable-gpu', '--disable-workspace-trust',
       '--skip-welcome', '--skip-release-notes', `--user-data-dir=${userData}`,
       // E2E_DISABLE: extension ids to start disabled (e.g. upstream VaporView installed next to ours)
       ...(process.env.E2E_DISABLE || '').split(',').filter(Boolean).map((x) => `--disable-extension=${x}`)],
-    extensionTestsEnv: { VAPORVIEW_E2E: '1', E2E_FILTER: process.env.E2E_FILTER || '', E2E_EXCLUDE: process.env.E2E_EXCLUDE || '', E2E_ROOT: root, E2E_EXT_ID: id,
-      VAPORVIEW_CMUX_CACHE: svCache, E2E_ALSO_IDS: alsoIds.join(','), E2E_DISABLE: process.env.E2E_DISABLE || '', E2E_WCZ: process.env.E2E_WCZ || '', E2E_FSDB: process.env.E2E_FSDB || '', E2E_FORMAT: process.env.E2E_FORMAT || 'fsdb', E2E_WISP_HELPER: bundledHelper, E2E_FIXTURES_FMT_DIR: process.env.E2E_FIXTURES_FMT_DIR || '', E2E_DEMO_FILES: process.env.E2E_DEMO_FILES || '', E2E_FSDB_WINDOWED: process.env.E2E_FSDB_WINDOWED || '', E2E_WCZ_WINDOWED: process.env.E2E_WCZ_WINDOWED || '', E2E_LONGTASKS_OPTIONAL: process.env.E2E_LONGTASKS_OPTIONAL || '',
+    extensionTestsEnv: { VAPORVIEW_E2E: '1', E2E_FILTER: process.env.E2E_FILTER || '', E2E_OPEN_FILES: process.env.E2E_OPEN_FILES || '', E2E_EXCLUDE: process.env.E2E_EXCLUDE || '', E2E_ROOT: root, E2E_EXT_ID: id,
+      VAPORVIEW_CMUX_CACHE: svCache, E2E_ALSO_IDS: alsoIds.join(','), E2E_DISABLE: process.env.E2E_DISABLE || '', E2E_WCZ: process.env.E2E_WCZ || '', E2E_FSDB: process.env.E2E_FSDB || '', E2E_FSDB_DIR: process.env.E2E_FSDB_DIR || '', E2E_WCZ_TOOLS: process.env.E2E_WCZ_TOOLS || '', E2E_FORMAT: process.env.E2E_FORMAT || 'fsdb', E2E_WISP_HELPER: bundledHelper, E2E_FIXTURES_FMT_DIR: process.env.E2E_FIXTURES_FMT_DIR || '', E2E_DEMO_FILES: process.env.E2E_DEMO_FILES || '', E2E_FSDB_WINDOWED: process.env.E2E_FSDB_WINDOWED || '', E2E_WCZ_WINDOWED: process.env.E2E_WCZ_WINDOWED || '', E2E_LONGTASKS_OPTIONAL: process.env.E2E_LONGTASKS_OPTIONAL || '',
       // vscode-port: the big demo design folder (suite/demo-big.test.cjs)
       E2E_DEMO_BIG: process.env.E2E_DEMO_BIG || '', E2E_DEMO_UNDUMPED: process.env.E2E_DEMO_UNDUMPED || '',
       // vscode-port: demo folder for suite/demo-trace.test.cjs

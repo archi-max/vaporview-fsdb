@@ -194,13 +194,21 @@ const TRACE_CASES = [
   { d: 'h', sig: 'tb_h.ms', t: 30000, kind: 'initial', file: 'tb_h.sv', line: 30, stmt: "ms = 8'h99;", root: 'testbench' },
 
   // ---- I: writes that are found though not re-executed (approximate, never "no driver") ----
-  // A loop-indexed comb write, per-lane counters in a loop, byte writes into memory words in a loop.
+  // A loop-indexed comb write, per-lane counters in a loop, byte writes into memory words in a loop. On the
+  // model before loops were unrolled (each loop one opaque statement); unrolled, below.
   { d: 'i', sig: 'tb_i.dut.pop', t: 30000, kind: 'proc', proc: 'AlwaysComb', file: 'i_drivers.sv', line: 23, stmt: 'for (int t = 0; t < 4; t++)',
-    trust: 'approximate', reasons: ['statement'], noReasons: ['noWrite'] },
+    dumps: ['icarus+oploop'], trust: 'approximate', reasons: ['statement'], noReasons: ['noWrite'] },
   { d: 'i', sig: 'tb_i.dut.lost[2]', t: 30000, kind: 'proc', proc: 'AlwaysFF', file: 'i_drivers.sv', line: 27, stmt: 'for (int c = 0; c < 4; c++) if (valid[c]',
-    trust: 'approximate', reasons: ['statement'], noReasons: ['noWrite'] },
+    dumps: ['icarus+oploop'], trust: 'approximate', reasons: ['statement'], noReasons: ['noWrite'] },
   { d: 'i', sig: 'tb_i.dut.mem[0]', t: 30000, kind: 'proc', proc: 'Always', file: 'i_drivers.sv', line: 30, stmt: 'for (int b = 0; b < 4; b++)',
-    trust: 'approximate', reasons: ['statement'], noReasons: ['noWrite'] },
+    dumps: ['icarus+oploop'], trust: 'approximate', reasons: ['statement'], noReasons: ['noWrite'] },
+  // The same loops unrolled (constant bounds): the statement inside the loop, re-executed.
+  { d: 'i', sig: 'tb_i.dut.pop', t: 30000, kind: 'proc', proc: 'AlwaysComb', file: 'i_drivers.sv', line: 23, stmt: "pop[t] = valid[t] && pick == 2'(t);",
+    trust: 'computed', noReasons: ['noWrite', 'statement'] },
+  { d: 'i', sig: 'tb_i.dut.lost[2]', t: 30000, kind: 'proc', proc: 'AlwaysFF', file: 'i_drivers.sv', line: 27, stmt: "lost[c] <= lost[c] + 1'b1;",
+    trust: 'exact', noReasons: ['noWrite', 'statement'] },
+  { d: 'i', sig: 'tb_i.dut.mem[0]', t: 30000, kind: 'proc', proc: 'Always', file: 'i_drivers.sv', line: 30, stmt: 'mem[widx][8*b +: 8] <= wdata[8*b +: 8];',
+    trust: 'computed', noReasons: ['noWrite', 'statement'] },
   // The testbench: x++ in a clocked block; a $value$plusargs output and an initial block that also
   // calls a dump task the elaborator doesn't know.
   { d: 'i', sig: 'tb_i.settle', t: 30000, kind: 'proc', proc: 'Always', file: 'tb_i.sv', line: 14, stmt: 'settle++;', noReasons: ['noWrite'] },
@@ -438,10 +446,13 @@ function runTraceChecks() {
   const base = (f) => (f ? String(f).split('/').pop() : f);
 
   // (options: a fresh engine with those engine options, not shared)
-  function engineFor(d, variant, options) {
-    const key = d + '.' + variant;
+  function engineFor(d, variant0, options) {
+    const key = d + '.' + variant0;
     if (engines[key] && !options) { return engines[key]; }
-    const modelName = d === 'c' && variant === 'icarus' ? 'c.icarus' : d;
+    // '<variant>+oploop': that dump with the model a sidecar gave before for loops were unrolled
+    // (models/<d>.oploop.json: every for loop one opaque statement), for the opaque-loop paths.
+    const [variant, mod] = String(variant0).split('+');
+    const modelName = mod === 'oploop' || variant === 'macro' ? d + '.oploop' : d === 'c' && variant === 'icarus' ? 'c.icarus' : d;
     const all = JSON.parse(traceFiles.models[modelName]);
     // 'stale': the Icarus dump with the model an older sidecar gave for that testbench.
     if (variant === 'stale' || variant === 'nowrites') { staleModel(all, variant === 'stale'); }
@@ -1274,7 +1285,7 @@ function runTraceChecks() {
         const why = (st) => [st.activation && st.activation.time, st.trust, (st.reasons || []).some((r) => r.code === 'rewrites')];
         chainWant('O H6: a condition on a local temp cuts on the temp\'s sources', why(await O.engine.active('tb_o.dut.q', 90)), [45, 'exact', false]);
         chainWant('O H6: through a chain of temps', why(await O.engine.active('tb_o.dut.q2', 90)), [45, 'exact', false]);
-        const q3 = await O.engine.active('tb_o.dut.q3', 90);
+        const q3 = await engineFor('o', 'plain+oploop').engine.active('tb_o.dut.q3', 90);
         chainWant('O H6: a temp set inside a loop: rewrites may be missed, not exact', [q3.trust !== 'exact', (q3.reasons || []).some((r) => r.code === 'rewrites')], [true, true]);
         // H7: block locals in always blocks are static: one a path reads before every path has
         // assigned it carries the last activation's value. q (prev read before prev = d) and q2 (t3
@@ -1295,11 +1306,23 @@ function runTraceChecks() {
         chainWant('D H7: a carried local read on a branch under an x condition: rewrites, not exact', [dq4.trust !== 'exact', has(dq4, 'rewrites')], [true, true]);
         // q5: t5 set in a loop (opaque), its text naming t5: rewrites; the same when the text
         // names it only through a macro (a backtick: every local counts as named).
-        const dq5 = await D.engine.active('tb_d.dut.q5', 90);
+        const dq5 = await engineFor('d', 'plain+oploop').engine.active('tb_d.dut.q5', 90);
         chainWant('D: a loop that names the condition\'s local: rewrites', [dq5.trust !== 'exact', has(dq5, 'rewrites')], [true, true]);
         const { engine: DM } = engineFor('d', 'macro', {});
         const mq5 = await DM.active('tb_d.dut.q5', 90);
         chainWant('D: a loop whose text names the local only through a macro: rewrites', [mq5.trust !== 'exact', has(mq5, 'rewrites')], [true, true]);
+        // Unrolled (constant bounds, one iteration): the temp is set by a statement the walk follows, so no rewrite
+        // is missed: q3 and q5 as exact as the temps outside loops.
+        const uq3 = await O.engine.active('tb_o.dut.q3', 90), uq5 = await D.engine.active('tb_d.dut.q5', 90);
+        chainWant('O H6: a temp set inside an unrolled loop is followed: exact', why(uq3), [45, 'exact', false]);
+        chainWant('D: a loop setting the condition\'s local, unrolled: exact', why(uq5), [45, 'exact', false]);
+        // An unrolled loop's step shows the iteration that wrote (c = 2) and its decisions only, the
+        // earlier iterations counted; its inputs read through the loop variable are named by element.
+        const li = await engineFor('i', 'icarus').engine.active('tb_i.dut.lost[2]', 30000);
+        chainWant('I: an unrolled loop\'s step: the writing iteration, its decisions, element-named inputs',
+          JSON.stringify([li.iteration, li.earlierIterations, (li.decisions || []).map((d) => [d.src, d.taken]), (li.fanin || []).map((f) => [f.name, f.value, f.role])]),
+          JSON.stringify([[{ name: 'c', value: 2 }], 2, [['!rst_n', 'else'], ["valid[c] && pick != 2'(c)", 'then']],
+            [['clk', '1', 'clock'], ['rst_n', '1', 'control'], ['valid[2]', '1', 'control'], ['pick', '01', 'control'], ['lost[2]', '00000000', 'data']]]));
         // H8: a static local's initialiser runs once (q: static p = 0, then p = d: the last d is
         // carried; d = 5 sampled at 35 writes q's 1 again at 45): rewrites, not exact. An automatic
         // local is fresh each activation (q2: a, no initialiser): never carried.

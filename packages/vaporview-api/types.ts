@@ -94,6 +94,8 @@ export interface MarkerSetEvent {
   uri: string;
   time: number;
   units: string;
+  /** vscode-port (0.1.1, additive): which marker moved, 0 = the marker, 1 = the alt marker. Absent means the marker. */
+  markerType?: number;
 }
 
 export interface SignalEvent {

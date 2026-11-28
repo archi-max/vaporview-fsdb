@@ -13,3 +13,9 @@ for want in 'waveform dump: extension/dump.fsdb' 'vendor name in path: extension
   grep -qF "FAIL $want" <<< "$out" || { echo "MISSED: $want"; ok=0; }
 done
 [ $rc -ne 0 ] && [ $ok = 1 ] && echo "PASS check-vsix-selftest (gate failed on all 4 planted problems)" || { echo "FAIL check-vsix-selftest"; exit 1; }
+# vscode-port: the repository's internal/ notes (FSDB format) must never ship: plant one in a second copy
+R2=$(mktemp -d "${TMPDIR:-/tmp}/check-vsix-red2.XXXXXX"); trap 'rm -rf "${R:?}" "${R2:?}"' EXIT
+cp "$1" "$R2/red.vsix"; mkdir -p "$R2/extension/internal/fsdb-format"; echo n > "$R2/extension/internal/fsdb-format/NOTES.md"
+(cd "$R2" && zip -q red.vsix extension/internal/fsdb-format/NOTES.md)
+out=$("$HERE/check-vsix.sh" "$R2/red.vsix" 2>&1); rc=$?
+[ $rc -ne 0 ] && grep -qF "FAIL internal notes file: extension/internal/fsdb-format/NOTES.md" <<< "$out" && echo "PASS check-vsix-selftest internal/ (gate failed on the planted notes file)" || { echo "FAIL check-vsix-selftest internal/"; exit 1; }

@@ -54,7 +54,7 @@ module.exports = {
     await vscode.commands.executeCommand('waveformViewer.loadViewerState', { documentUri: uri, sessionFileUri: vscode.Uri.file(sessionFile).toString() });
     await until(async () => (await rowsOf(uri)).length === 1, 'row after the session load');
     const events = [];
-    const sub = ext.exports.onDidSetMarker((e) => { if (String(e.uri) === uri) { events.push(e.time); } });
+    const sub = ext.exports.onDidSetMarker((e) => { if (String(e.uri) === uri) { events.push(e.time === undefined ? null : e.time); } });
     try {
       for (const [how, t] of [['user', 40], ['quiet', 60]]) {
         if (how === 'user') { await vscode.commands.executeCommand('waveformViewer.setMarker', { uri, time: t }); }
@@ -66,11 +66,45 @@ module.exports = {
         await until(async () => JSON.parse(fs.readFileSync(sessionFile, 'utf8')).markerTime === t, `the saved session has markerTime ${t} (${how})`, 10000, 200);
         await new Promise((r) => setTimeout(r, 1500)); // (any event the save causes)
         const after = events.slice(before);
+        assert.ok(!after.some((x) => x === null || x === undefined || !Number.isFinite(Number(x))), `a save fires no time-less marker event (${how}): ${JSON.stringify(after)}`);
         assert.strictEqual(await searchBox(), String(t), `the search box keeps ${t} after save (${how})`);
         assert.strictEqual((await vscode.commands.executeCommand('waveformViewer.getViewerState', { uri })).markerTime, t, `the extension keeps markerTime ${t} after save (${how})`);
         console.log(`  DIAGNOSTIC save (${how} marker ${t}): onDidSetMarker times after save ${JSON.stringify(after)}`);
       }
     } finally { sub.dispose(); }
     await closeAll();
+  },
+
+  // The other save path (CVA6 case): no session file, so saveSessionToFile has no uri. With
+  // files.autoSave off it shows a save dialog no test can answer; afterDelay takes the same no-uri path and throws
+  // "Save cancelled" instead. Nothing on the way may emit a marker event, null or not, or move the marker.
+  'save with no session file (no-uri path): no marker event, the marker and the search box keep the time': async () => {
+    await closeAll();
+    const ext = await activate();
+    const files = vscode.workspace.getConfiguration('files');
+    const prev = files.inspect('autoSave');
+    await files.update('autoSave', 'afterDelay', vscode.ConfigurationTarget.Global);
+    try {
+      const uri = String(await open('counter.vcd'));
+      await pageReady();
+      await vscode.commands.executeCommand('waveformViewer.addVariable', { uri, instancePath: 'top.cnt' });
+      await until(async () => (await rowsOf(uri)).length === 1, 'one row');
+      const events = [];
+      const sub = ext.exports.onDidSetMarker((e) => { if (String(e.uri) === uri) { events.push(e.time === undefined ? null : e.time); } });
+      try {
+        await vscode.commands.executeCommand('waveformViewer.setMarker', { uri, time: 50, units: 'ns' });
+        await vscode.commands.executeCommand('waveformViewer.setMarker', { uri, time: 40, units: 'ns' });
+        await until(async () => (await vscode.commands.executeCommand('waveformViewer.getViewerState', { uri })).markerTime === 40, 'marker 40');
+        await until(async () => (await searchBox()) === '40', 'marker 40 in the search box');
+        const before = events.length;
+        await vscode.commands.executeCommand('workbench.action.files.save').then(() => {}, () => {}); // (rejects: no session file)
+        await new Promise((r) => setTimeout(r, 2000));
+        const after = events.slice(before);
+        console.log(`  DIAGNOSTIC save no-session: onDidSetMarker before ${JSON.stringify(events.slice(0, before))}, after save ${JSON.stringify(after)}`);
+        assert.deepStrictEqual(after, [], 'a save with no session file fires no marker event');
+        assert.strictEqual((await vscode.commands.executeCommand('waveformViewer.getViewerState', { uri })).markerTime, 40, 'markerTime kept');
+        assert.strictEqual(await searchBox(), '40', 'the search box keeps 40');
+      } finally { sub.dispose(); }
+    } finally { await files.update('autoSave', prev && prev.globalValue, vscode.ConfigurationTarget.Global); await closeAll(); }
   },
 };

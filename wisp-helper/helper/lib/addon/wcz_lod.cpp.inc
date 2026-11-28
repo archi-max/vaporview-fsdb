@@ -50,6 +50,7 @@ static void init() {
   using namespace wczsrc;
   reset();
   if (!g_f.open || !g_f.rd.complete()) return;
+  if (g_f.rd.indexPaged()) { g_nsig = g_f.rd.nLodSigs(); return; }  // one LodSig per signal with SigX.lod set (checked per signal on use); no pass over every SigX
   for (uint32_t i = 0; i < g_f.rd.nSignals(); i++) if (g_f.rd.dataOf(i) == i && g_f.rd.sum(i).lod != wcz::NONE32) g_nsig++;
 }
 

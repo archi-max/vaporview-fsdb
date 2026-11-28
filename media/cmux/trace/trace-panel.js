@@ -134,6 +134,13 @@
     body.append(el('div', 'muted engine', s.traceEngineCmux || 'Traced by the slang design model'));
     if (st.stmt && st.stmt.src) { const c = el('div', 'code stmt', st.stmt.src); if (loc) { c.addEventListener('click', () => open(loc)); } body.append(c); }
     for (const m of st.merged || []) { body.append(el('div', 'code muted', '↔ ' + m.src)); }
+    // An unrolled loop: the iteration that wrote (its decisions below are that iteration's only); the
+    // earlier iterations are counted, never listed.
+    if (st.iteration && st.iteration.length) {
+      const it = st.iteration.map((x) => `${x.name} = ${x.value}`).join(', ');
+      const more = st.earlierIterations ? ' · ' + format(s.traceEarlierIterations || 'earlier iterations (%@) not shown', String(st.earlierIterations)) : '';
+      body.append(el('div', 'muted iteration', format(s.traceIteration || 'in loop iteration %@', it) + more));
+    }
     if (st.decisions && st.decisions.length) {
       const ul = el('ul', 'decisions');
       for (const d of st.decisions) {

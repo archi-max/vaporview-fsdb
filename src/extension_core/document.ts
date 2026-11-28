@@ -335,7 +335,9 @@ export class VaporviewDocument extends vscode.Disposable implements vscode.Custo
     if (event.markerTime || event.markerTime === 0) {
       this.webviewContext.markerTime = event.markerTime;
     }
-    if (event.altMarkerTime || event.altMarkerTime === 0) {
+    // vscode-port: null = the viewer has no alt marker (cleared by a session or undo state without one);
+    // upstream dropped it, so the state and a saved session kept the old alt time. Absent = not given, kept.
+    if (event.altMarkerTime || event.altMarkerTime === 0 || event.altMarkerTime === null) {
       this.webviewContext.altMarkerTime = event.altMarkerTime;
     }
     if (event.displayTimeUnit) {
@@ -701,11 +703,14 @@ export class VaporviewDocument extends vscode.Disposable implements vscode.Custo
       const metadata = this.netlistIdTable[netlistId];
       if (!metadata) { return; }
       const noValues = (metadata as {unavailable?: {reason: string}}).unavailable;
-      if (noValues) { unavailable.push(metadata.instancePath() + ': ' + noValues.reason); return; }
+      // vscode-port: a declared variable without values is a row that says "no value (<reason>)", never x;
+      // the webview asks no data for it (no signal id).
+      if (noValues) { unavailable.push(metadata.instancePath() + ': ' + noValues.reason); }
 
       instancePathList.push(metadata.instancePath());
       signalList.push({
-        signalId: metadata.signalId,
+        signalId: noValues ? undefined : metadata.signalId,
+        noValue: noValues ? noValues.reason : undefined,
         signalWidth: metadata.width,
         signalName: metadata.name,
         scopePath: metadata.scopePath,
@@ -719,10 +724,9 @@ export class VaporviewDocument extends vscode.Disposable implements vscode.Custo
     });
 
     if (unavailable.length > 0) { // vscode-port
+      // vscode-port: the rows say it themselves; the note stays for scripted callers (wisp messages)
       const noValuesMsg = 'No values in this file for ' + unavailable.slice(0, 3).join('; ') + (unavailable.length > 3 ? ` (and ${unavailable.length - 3} more)` : '');
-      vscode.window.showWarningMessage(noValuesMsg);
       (this._handler as {noteMessage?: (m: string) => void}).noteMessage?.(noValuesMsg);
-      if (signalList.length === 0) { return; }
     }
     this.webviewPanel.webview.postMessage({
       command: 'add-variable',

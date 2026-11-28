@@ -1,5 +1,5 @@
 // vscode-port: the branch Trace Driver names must agree with the dump. The user's demo design (dbg_top: two
-// `counter`s, u1 enabled by en1 = phase[0]) on its VCS-run twin (open() prefers <rel>.vcs.<fmt>), where the port copy
+// `counter`s, u1 enabled by en1 = phase[0]) on its VCS-run twin (open() prefers <rel>.sim.<fmt>), where the port copy
 // dbg_top.u1.en is not in the dump (VCS dumps no port copies): Trace reads it through its connection (.en(en1)).
 // u1.cnt goes 01 -> 02 at the 35 edge (en = 1: `cnt <= next` ran) and holds at the 45 edge (en = 0).
 // FSDB then WCZ (E2E_FORMAT). Run: tools/linux-test.sh fmt trace-branch

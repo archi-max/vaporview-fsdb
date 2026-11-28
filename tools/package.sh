@@ -183,7 +183,7 @@ for T in $TARGETS; do
   rm -f "$F"
   # vscode-port: README images stay relative, so the details page loads them from the installed
   # extension (the repository is private; rewritten github.com/raw links would not load)
-  VV_PREBUILT=1 "$VSCE" package ${TFLAG[@]+"${TFLAG[@]}"} --no-dependencies --pre-release --no-rewrite-relative-links -o "$F" 2>&1 | grep -vE '^\s*$' | tail -4
+  VV_PREBUILT=1 "$VSCE" package ${TFLAG[@]+"${TFLAG[@]}"} --pre-release --no-rewrite-relative-links -o "$F" 2>&1 | grep -vE '^\s*$' | tail -4
   VSIXES+=("$F")
 done
 rm -rf "${HERE:?}/bin" BUILD-INFO.txt

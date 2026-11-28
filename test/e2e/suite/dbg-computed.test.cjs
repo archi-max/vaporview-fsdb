@@ -2,7 +2,7 @@
 // VCS does not store design H's 2-driver wire tb_h.dut.bus) ran to the end and never stopped: the helper refuses
 // search / edge for computed ids ("a computed signal answers window requests only") and the refusal was lost in the
 // search. The debugger now answers them through exact windows, and a search that fails stops the run with the reason.
-// FSDB (h.vcs.fsdb, outsideWrites none), then WCZ (the converter stores bus). Truth: tb_h.sv, bus = b (1010) before
+// FSDB (h.sim.fsdb, outsideWrites none), then WCZ (the converter stores bus). Truth: tb_h.sv, bus = b (1010) before
 // t=30, a (0101) from 30.
 // SPDX-License-Identifier: GPL-3.0-or-later
 const { vscode, assert, until } = require('./helpers.cjs');

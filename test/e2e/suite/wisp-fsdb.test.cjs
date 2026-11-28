@@ -56,6 +56,57 @@ module.exports = {
     }
   },
 
+  // vscode-port: task / function scopes ($scope function from a VCD, FSDB scope tag 0x2). The 0.1.0 helper
+  // (wcz 15.12) refused the whole file ("unsupported scope tag 0x2"); 15.14+ reads them as scopes. Red on the 0.1.0
+  // helper, green on 15.15. Fixtures (ours, made from our own VCDs; FSDB, so never in the repo):
+  // <E2E_FIXTURES_FMT_DIR>/scope0x2/{s,s_full}-d74d114.{fsdb,vcd}; without them this prints SKIP.
+  'wisp fsdb: an FSDB with task / function scopes opens, with the same names and values as its VCD': async () => {
+    const dir = path.join(process.env.E2E_FIXTURES_FMT_DIR || '', 'scope0x2');
+    const names = ['s-d74d114', 's_full-d74d114'];
+    if (!(await w.useHelper('scope types'))) return;
+    for (const n of names) for (const e of ['.fsdb', '.vcd']) {
+      if (!fs.existsSync(path.join(dir, n + e))) { console.log(`SKIP scope types: no ${n + e} in ${dir}`); return; }
+    }
+    for (const n of names) {
+      const fu = vscode.Uri.file(path.join(dir, n + '.fsdb'));
+      await vscode.commands.executeCommand('vaporview.openFile', { uri: fu });
+      const ws = await until(async () => { const s = await w.wispState(fu); return s && (s.messages.length || s.source) ? s : null; }, n + ' open');
+      assert.strictEqual(ws.refused || null, null, n + ': not refused: ' + JSON.stringify(ws.messages));
+      assert.ok(!ws.messages.some((m) => /scope tag/.test(m)), n + ': ' + JSON.stringify(ws.messages));
+      // the VCD the FSDB was made from, opened as itself (helpers.open would swap it for its format twin)
+      const vuri = vscode.Uri.file(path.join(dir, n + '.vcd'));
+      await vscode.commands.executeCommand('vaporview.openFile', { uri: vuri });
+      const vu = String(vuri);
+      await until(async () => { const d = await vscode.commands.executeCommand('waveformViewer.getOpenDocuments');
+        const l = Array.isArray(d) ? d : (d && d.documents) || []; return l.some((u) => String(u) === vu); }, n + '.vcd open');
+      const nf = await netlist(String(fu)), nv = await netlist(vu);
+      assert.ok(!nf.error && !nv.error, JSON.stringify([nf.error, nv.error]));
+      const strip = (p) => p.replace(/\[\d+:\d+\]$/, '');
+      const pf = nf.vars.map((v) => strip(v.path)).sort(), pv = nv.vars.map((v) => strip(v.path)).sort();
+      assert.deepStrictEqual(pf, pv, n + ': same names as the VCD');
+      // (the function scope swizzle holds no variables in either fixture, and a scope without variables is not listed
+      // for the VCD either; the scope that holds it, tb_s.u_mid, and the scopes after it must be complete: s_full)
+      if (n.startsWith('s_full')) {
+        const sw = await vscode.commands.executeCommand('vaporview.e2e.scopeWalk', String(fu), 'tb_s.u_mid');
+        assert.ok(sw && !sw.error && sw.vars.length === 6, n + ': tb_s.u_mid lists its 6 variables: ' + JSON.stringify(sw).slice(0, 300));
+      }
+      const paths = nf.vars.filter((v) => !v.unavailable && v.signalId >= 0).map((v) => v.path);
+      const vpath = new Map(nv.vars.map((v) => [strip(v.path), v.path]));
+      // (a VCD's values answer once its body has loaded: wait for the first answer of both before comparing)
+      const vps = paths.map((p) => vpath.get(strip(p)));
+      await until(async () => { const x = await values(vu, 0, vps), y = await values(String(fu), 0, paths);
+        return vps.every((p) => x[p] !== undefined) && paths.every((p) => y[p] !== undefined); }, n + ' first values', 30000, 200);
+      for (const t of [0, 5, 10, 15, 20, 25, 30]) {
+        const a = await values(String(fu), t, paths), b = await values(vu, t, paths.map((p) => vpath.get(strip(p))));
+        // (a VCD row may answer as a JSON list text, '[[],"0"]': compare the last value of each)
+        const last = (x) => { const m = String(x).match(/([0-9a-zA-Z]+)"?\]*$/); return m ? m[1] : String(x); };
+        for (const p of paths) assert.strictEqual(last(a[p]), last(b[vpath.get(strip(p))]), `${n} ${p} at ${t}: fsdb ${JSON.stringify(a[p])} vcd ${JSON.stringify(b[vpath.get(strip(p))])} (vcd path ${vpath.get(strip(p))})`);
+      }
+      console.log(`  DIAGNOSTIC ${n}: ${nf.vars.length} vars, ${paths.length} compared at 7 times`);
+      await closeAll();
+    }
+  },
+
   'wisp fsdb: a refused FSDB (open refused) shows the reason': async () => {
     if (!(await ready('fsdb refused', ['refused.trunc4096.fsdb']))) return;
     const uri = vscode.Uri.file(path.join(w.FSDB_DIR, 'refused.trunc4096.fsdb'));
@@ -84,6 +135,8 @@ module.exports = {
       assert.ok(/plan byte limit/.test(m), "the helper's text: " + m);
       assert.ok(/vaporview\.wisp\.planBudgetMB/.test(m) && /size limit, not a damaged file/.test(m), 'hint names the setting: ' + m);
       assert.ok(!/corrupted/i.test(m), 'never "corrupted": ' + m);
+      // vscode-port: the 15.15 helper appends its own variable (RUN_PLAN_BUDGET_MB); users see the setting only
+      assert.ok(!/RUN_PLAN_BUDGET_MB|on this helper/.test(m), 'names the setting, not the helper variable: ' + m);
       assert.ok(/refused/.test(ws.status), ws.status);
       const page = await until(() => vscode.commands.executeCommand('vaporview.e2e.failedOpen', String(uri)), 'failed-open page');
       assert.ok(/plan byte limit/.test(page) && /id="open-setting"/.test(page) && /planBudgetMB/.test(page), 'the tab shows the message and a settings link: ' + page);
@@ -150,7 +203,7 @@ module.exports = {
     } finally { await w.setSetting('wisp.verifyStart', undefined); fs.rmSync(dir, { recursive: true, force: true }); }
   },
 
-  'wisp fsdb: declared signals without values are listed with the reason and never become rows': async () => {
+  'wisp fsdb: declared signals without values are listed with the reason and add as "no value (<reason>)" rows': async () => {
     if (!(await ready('fsdb unavailable', ['cc_cdc_fifo_gray.gate.fsdb']))) return;
     const uri = String(await open(vscode.Uri.file(path.join(w.FSDB_DIR, 'cc_cdc_fifo_gray.gate.fsdb'))));
     const nl = await netlist(uri);
@@ -166,7 +219,7 @@ module.exports = {
     await vscode.commands.executeCommand('waveformViewer.addVariable', { uri, instancePath: un[0].path });
     const ws = await until(async () => { const s = await w.wispState(uri); return s.messages.some((m) => /No values in this file/.test(m)) ? s : null; }, 'no-values message');
     assert.ok(ws.messages.some((m) => m.includes(un[0].unavailable.reason)), JSON.stringify(ws.messages));
-    assert.strictEqual((await w.state()).rows.length, before, 'no row added');
+    assert.strictEqual((await w.state()).rows.length, before + 1, 'one no-value row added (bridge-novalue checks its text)'); // vscode-port
     console.log(`  DIAGNOSTIC ${un.length} vars without values, e.g. ${un[0].path}: ${un[0].unavailable.state}: ${un[0].unavailable.reason}`);
     await closeAll();
   },
@@ -331,7 +384,7 @@ module.exports = {
     // The user's case: the setting lives in the project's .vscode/settings.json, not in user settings. A machine-scoped
     // setting is ignored there (VS Code drops it), which left dbg.fsdb's port copies without values.
     const fmt = process.env.E2E_FIXTURES_FMT_DIR || '';
-    const files = [path.join(fmt, 'fsdb/test/e2e/fixtures/dbg/dbg.vcs.fsdb'), path.join(fmt, 'wcz/test/e2e/fixtures/dbg/dbg.vcs.wcz')];
+    const files = [path.join(fmt, 'fsdb/test/e2e/fixtures/dbg/dbg.sim.fsdb'), path.join(fmt, 'wcz/test/e2e/fixtures/dbg/dbg.sim.wcz')];
     if (!(await w.useHelper('outsideWrites workspace'))) return;
     if (!fmt || !files.every((f) => fs.existsSync(f))) { console.log('SKIP outsideWrites workspace: no dbg.vcs twins under ' + fmt); return; }
     const cfg = () => vscode.workspace.getConfiguration('vaporview');
@@ -364,11 +417,37 @@ module.exports = {
     }
   },
 
+  // vscode-port: a computed bit select from a vector declared with an ascending range ([0:2]) reads the
+  // declared bit, not the bit at the other end (wcz 15.17 derive_eval SLICE fix). On Coral scalar,
+  // sgnj_extension_bit = inp_pipe_op_mod_q[2] ? ... : 1'b1: the reference reader gives 1 from 0; 15.15 / 15.16 read
+  // q[0] (x, then 0) and gave x@0, 1@1,515,000. Red on the 15.15 helper, green on 15.17. Fixture: internal
+  // (E2E_FSDB_DIR/coral_scalar.fsdb, sha256 04fb9cec…), never in the repo; without it this prints SKIP.
+  'wisp fsdb: a computed select from an ascending-range vector reads the declared bit (outsideWrites none)': async () => {
+    if (!(await ready('ascending select', ['coral_scalar.fsdb']))) return;
+    const base = 'top.dut.core.score.floatCore.floatCoreWrapper.core.gen_operation_groups[2].i_opgroup_block.gen_parallel_slices[%].active_format.i_fmt_slice.gen_num_lanes[0].active_lane.lane_instance.i_noncomp.sgnj_extension_bit';
+    const names = ['0', '4'].map((k) => base.replace('%', k));
+    const last = (v) => (Array.isArray(v) ? last(v[v.length - 1]) : v);
+    const vals = async (uri, t) => {
+      const r = await vscode.commands.executeCommand('waveformViewer.getValuesAtTime', { uri: String(uri), time: t, instancePaths: names });
+      const out = {};
+      for (const x of r || []) { let v = x.value; if (typeof v === 'string') { try { v = JSON.parse(v); } catch { v = [v]; } } out[x.instancePath] = v === undefined ? undefined : String(last(v)).toLowerCase(); }
+      return out;
+    };
+    try {
+      await w.setSetting('wisp.outsideWrites', 'none');
+      const uri = String(await open(vscode.Uri.file(path.join(w.FSDB_DIR, 'coral_scalar.fsdb'))));
+      for (const t of [0, 1000000, 1515000, 2000000]) {
+        const got = await until(async () => { const o = await vals(uri, t); return names.every((n) => o[n] !== undefined) ? o : null; }, 'ascending select @' + t, 120000, 250);
+        for (const n of names) assert.strictEqual(got[n], '1', `${n.replace(/^.*gen_parallel_slices/, 'slices')} at ${t}: ${got[n]} (reference: 1 from 0)`);
+      }
+    } finally { await w.setSetting('wisp.outsideWrites', undefined); await closeAll(); }
+  },
+
   'wisp fsdb: outsideWrites none computes unlinked port copies; values, edges and counts equal the VCD': async () => {
     const fmt = process.env.E2E_FIXTURES_FMT_DIR || '';
     const repo = path.resolve(__dirname, '../../..');
     const cases = [['dbg/dbg', ['dbg_top.w0', 'dbg_top.w1', 'dbg_top.u1.en']], ['link/fsm', ['tb.y', 'tb.busy']]];
-    const fsdbOf = (b) => path.join(fmt, 'fsdb/test/e2e/fixtures', b + '.vcs.fsdb');
+    const fsdbOf = (b) => path.join(fmt, 'fsdb/test/e2e/fixtures', b + '.sim.fsdb');
     if (!(await w.useHelper('outsideWrites'))) return;
     for (const [b] of cases) if (!fmt || !fs.existsSync(fsdbOf(b))) { console.log(`SKIP outsideWrites: no ${fsdbOf(b)}`); return; }
     const vals = async (uri, t, paths) => {
@@ -469,7 +548,7 @@ module.exports = {
   'wisp fsdb: the view ends past the last timestamp as the VCD view does (zoom to fit shows the last change)': async () => {
     const fmt = process.env.E2E_FIXTURES_FMT_DIR || '';
     const repo = path.resolve(__dirname, '../../..');
-    const f = ['counter.vcs.fsdb', 'counter.fsdb'].map((n) => path.join(fmt, 'fsdb/test/e2e/fixtures', n)).find((p) => fs.existsSync(p));
+    const f = ['counter.sim.fsdb', 'counter.fsdb'].map((n) => path.join(fmt, 'fsdb/test/e2e/fixtures', n)).find((p) => fs.existsSync(p));
     if (!(await w.useHelper('end padding')) || !f) { console.log('SKIP end padding: no counter FSDB twin'); return; }
     try {
       const vcd = vscode.Uri.file(path.join(repo, 'test/e2e/fixtures/counter.vcd'));

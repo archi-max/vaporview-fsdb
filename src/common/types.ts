@@ -145,7 +145,7 @@ export type WebviewStateEvent = {
   stateChangeType?: StateChangeType;
   markerTime?: number;
   defaultPixelTime?: number;
-  altMarkerTime?: number;
+  altMarkerTime?: number | null;
   displayTimeUnit?: string;
   selectedSignal?: NetlistId | null;
   displayedSignals?: SavedRowItem[];
@@ -167,6 +167,7 @@ export interface AddVariableSignal {
   encoding: string;
   msb: number;
   lsb: number;
+  noValue?: string; // vscode-port: declared, no values in the file (the reason); drawn as "no value (<reason>)"
 }
 
 export interface WebviewDropMessage {

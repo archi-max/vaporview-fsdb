@@ -1,8 +1,8 @@
 <!-- SPDX-License-Identifier: MIT -->
-<!-- doc: helper/README.md | written: 2026-11-25 -->
+<!-- doc: helper/README.md | written: 2026-11-26 -->
 # helper/: the waveform helper
 
-This page describes snapshot 15.12.
+This page describes snapshot 15.17.
 
 The helper, called Wisp, serves waveform data to viewers, scripts and agents over a pipe. Its program is
 `wisp-helper`, and its settings start with `WISP_`. It is one process with a thread pool. It opens a waveform file
@@ -54,7 +54,30 @@ wisp-helper [--workers N] [--cache-mb MB] [--text-budget-mb MB]
 
 Requests are JSON objects, one per line, on stdin. Replies are JSON lines on file descriptor 3, or on stdout when
 descriptor 3 is not open. A reply that carries binary data gives its length (`binLength`), and the bytes follow it on
-the same descriptor.
+the same descriptor. The first line the helper writes is `{"id":0,"ready":true,...}`. At the end of stdin it closes
+the file and exits with code 0.
+
+An example on the counter file of [quickstart.md](../docs/quickstart.md), with descriptor 3 closed so the replies go
+to stdout:
+
+```
+printf '%s\n' '{"id":1,"cmd":"open","file":"counter.wcz"}' \
+  '{"id":2,"cmd":"children","scopeOffsetIdx":0,"scopePath":"top"}' \
+  '{"id":3,"cmd":"valueAt","signalIds":[4],"t":100}' | build/helper/wisp-helper 3>&-
+```
+
+The replies, shortened where `...` stands:
+
+```
+{"id":0,"ready":true,"pid":...,"workers":4}
+{"id":1,"result":{"metadata":{...,"timeStart":0,"timeEnd":200,...,"timeUnit":"ns"},"top":[{"name":"top","type":"module","netlistId":0,"scopeOffsetIdx":0}],...,"source":"wcz",...},"ms":0.326}
+{"id":2,"result":{"scopes":[{"name":"u_cnt","type":"module","netlistId":1,"scopeOffsetIdx":1}],"vars":[{"name":"clk",...,"signalId":1,"width":1,...},{"name":"rst_n",...,"signalId":2,...},{"name":"en",...,"signalId":3,...}]},"ms":0.022}
+{"id":3,"result":{"values":["0111"],"cold":1},"ms":0.059}
+```
+
+Signal id 4 is `top.u_cnt.count`, listed by a `children` request on `scopeOffsetIdx` 1 and `scopePath`
+`top.u_cnt`. On a WCZ file a helper signal id is the `wcz-dump` signal number plus 1, so `wcz-dump at counter.wcz 3 100`
+prints the same `0111`.
 
 ## Requests
 
@@ -64,7 +87,7 @@ Each request has a `cmd` field and an optional `id`, which the reply carries bac
 |---|---|---|
 | `open` | `file`; `force` for a `.FAILED` file | the file's summary |
 | `close` | - | `{}` |
-| `children` | `scopePath` | the scopes and variables under it |
+| `children` | `scopeOffsetIdx` (from `open`'s `top` or a parent reply's `scopes`) and `scopePath` (the scope's full name, needed to list its variables) | the scopes and variables under it |
 | `stats` | - | memory, threads, settings; an FSDB open's computed names |
 | `verify` | - | `ok` and `ms` after the whole-file check (below) |
 | `window` | `signals`, `t0`, `t1` | the changes of each signal |
@@ -90,10 +113,15 @@ this helper does not support them. Any other `cmd` gets `unknown command`.
 
 ## Replies
 
-The hierarchy leaves out four reserved scopes and everything under them: `$object_root`, `$trans_root` and
-`$hidden_class` (class objects), and `$unreferenced_value_ids` (the converter's scope for value ids that no
-declaration names). Every other scope is listed, also one whose name starts with `$`: some tools name unnamed blocks
-that way (`$unm_blk_1`, `$ivl_for_loop0`). The value requests accept exactly the signal ids of the listed scopes.
+The hierarchy leaves out three reserved scopes and everything under them: `$trans_root` (transaction records),
+`$hidden_class` (the class definitions, also where it sits under `$object_root`) and `$unreferenced_value_ids` (the
+converter's scope for value ids that no declaration names). Every other scope is listed, also one whose name starts
+with `$`: some tools name unnamed blocks that way (`$unm_blk_1`, `$ivl_for_loop0`). The value requests accept exactly
+the signal ids of the listed scopes.
+
+`$object_root` is listed at the top level. It holds the class objects the simulation created: one scope per class,
+one scope per object under it (`uvm_root@1`), and the object's members as variables. A member has a signal id when the
+file carries its values; otherwise its entry has `signalId: null` and the reason, like any other name without values.
 
 A name the file declares with no values is still listed: its entry has `signalId: null` and an `unavailable` field
 with the state (`absent` or `unsupported`) and the reason the file names. A generic reason is given only when the file
@@ -158,6 +186,13 @@ What this means for requests:
   the same CPUs. How much this adds to a first read is not measured;
 - while the check runs, its memory counts as part of the open, also when it starts after the open, and no value
   request is refused with `worker memory limit`.
+- the pages of the dump that the check reads are given back as it goes: every 64 signals the helper looks at its
+  file-backed resident memory and gives the dump's pages back once that passes `WISP_CHECK_FILE_MB` (default 256;
+  0 = only when the check ends). They are given back once more when the check ends. A page read again later faults
+  back in from the file, usually from the page cache. `stats` `checkPageDrops` counts the times;
+- memory the helper has freed goes back to the system after the open, after the check and after each window request
+  that computed names (on Linux and macOS). Without it the freed memory still counts as in use, and a later request
+  gets less room for its computed names. `stats` `memoryGiveBacks` counts the times.
 
 With `WISP_DIRECT_OPEN=full`, the open scans every stored stream first, and the first value waits until every record
 has been decoded and checked. A file the converter refuses then gives no value at all. This open reads the whole
@@ -172,9 +207,14 @@ Other points on an FSDB open:
 - a file whose recorded begin or end time does not match its stored time periods does not open (`file time bounds
   do not match the stored periods`);
 - a file changed while it is open is not detected;
+- a dump whose plan is over the plan size cap is refused at open with the converter's message, followed by the
+  setting that raises the cap on this path: `RUN_PLAN_BUDGET_MB` (64 to 32768), with the value the plan needs when
+  the message gives its size. It raises both the planner's cap and the reader's. A byte count in
+  `FPLAN_MAX_PLAN_BYTES` or `RUN_PLAN_MAX_PLAN_BYTES` replaces the cap it applies to. `RUN_PLAN_LOOKAHEAD_MB` is a
+  converter setting; the helper does not read it;
 - not tested yet: the escaped-name rule and `unconsumed declaration bytes` through the helper, an unknown value
   encoding inside a stream, a signal wider than 1,048,576 bits, more than 1,048,576
-  changes of one signal at one time, and the plan size limit.
+  changes of one signal at one time.
 
 Port links work as in the converter, with links and full scope on and no force log by default. Without a force log,
 a forced port copy that leaves no stored history is not detected.
@@ -236,6 +276,10 @@ sampled views on this path, as on the dump-alone route of
 The read limit is the MB divided by the workers. With neither `--cache-mb` nor `WISP_CACHE_MB` given, each worker
 gets at least 256 MB. A port-link setting other than 0 or 1 refuses the open. WCZ files ignore the port-link
 settings. The footers are those of the value sections.
+
+The memory bounds (`WISP_WORKER_RSS_MB` and the bounds derived from it) count resident memory less the mapped
+files' pages on Linux (the kernel can drop those clean pages at any time). `stats` gives this measure as `boundKB`
+and the whole resident size as `rssKB`. On macOS the bounds count the whole resident size.
 
 ## Layout and tests
 

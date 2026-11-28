@@ -6,7 +6,8 @@
 //              auto). Inline values do not show in the SV editor yet, even with debug.inlineValues on: VS Code asks
 //              the InlineValuesProvider only for the editor of the stopped frame's source, and that source is the
 //              waveform (dbg.vcd). The baseline changes when that is fixed.
-//   dbg-break: Break When Changes on dbg_top.u1.cnt, Continue stops at 15 ns (Breakpoints view, paused on breakpoint).
+//   dbg-break: Break When Changes on dbg_top.u1.cnt, Continue stops at 15 ns (Breakpoints view, paused on breakpoint,
+//              Watch dbg_top.c0).
 const t = require('../e2e/suite/helpers.cjs');
 const { vscode, assert, until, query, sleep } = t;
 const D = require('../e2e/suite/dbg-helpers.cjs');
@@ -79,6 +80,17 @@ module.exports = {
       assert.strictEqual(r.ev.body.reason, 'breakpoint');
       assert.strictEqual(r.s.time, 15);
       await D.markerAt(uri, 15);
+      // The Watch carried over from dbg-step ("c0") resolves in the stopped instance, here dbg_top.u1, where c0 is not a
+      // name (by design since the signal-breakpoint stop scope). Watch the full path instead, so the shot shows a value.
+      await vscode.commands.executeCommand('workbench.debug.viewlet.action.removeAllWatchExpressions');
+      const w = await vscode.workspace.openTextDocument({ content: 'dbg_top.c0' });
+      const we = await vscode.window.showTextDocument(w, { preview: true, preserveFocus: false });
+      we.selection = new vscode.Selection(0, 0, 0, 'dbg_top.c0'.length);
+      await vscode.commands.executeCommand('editor.debug.action.selectionToWatch');
+      await sleep(300);
+      await vscode.commands.executeCommand('workbench.action.revertAndCloseActiveEditor');
+      // No click on the Call Stack: since dbg-walkfix (c45a1ac) the breakpoint stop itself focuses the top frame, so
+      // the shot shows Locals and the Watch value (before it, Variables stayed empty and the Watch "not available").
       await debugView();
       await t.screenshot('dbg-break-dark', { sidebar: true, settle: 1200, view: [0, 320] });
     } finally { await D.stopAll(); await unstate(); await vscode.commands.executeCommand('workbench.action.closeSidebar'); } // the next file's waveform must open at full width

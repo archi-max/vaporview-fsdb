@@ -140,7 +140,8 @@ export class SourceLink implements vscode.Disposable {
       // if the marker time we used differs from the one the context now holds.
       // The event carries the new time (ticks); the viewer's context (markerTime) may only update after it. Use the
       // event's time at once, then re-check against the context in case the marker moved some other way.
-      events.onDidSetMarker((e: { uri?: string; time?: number }) => {
+      events.onDidSetMarker((e: { uri?: string; time?: number; markerType?: number }) => {
+        if (e?.markerType === 1) { return; } // (the alt marker: inline values follow the marker only)
         if (e?.uri && typeof e.time === 'number') { this.markerFromEvent.set(e.uri, e.time); }
         this.markerEventAt = performance.now();
         this.markerEvents.push(this.markerEventAt); if (this.markerEvents.length > 128) { this.markerEvents.shift(); }

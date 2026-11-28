@@ -28,6 +28,7 @@
 #include "util.h"
 #include "js.h"
 #include "pool.h"
+#include "reserved_scopes.h"
 #include <zlib.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -69,7 +70,7 @@ struct Fns {
   Napi::Function openFile, unload, readMetadata, readScopes, getScopeChildren, readVars, readVarsCols, sourceInfo, sourceCount,
       cacheWindowCold, cacheWindow, cacheLoad, coldValueAt, coldValueNear, cacheValueAt, cacheLastChange, searchScan, cacheEdge,
       cacheFree, cacheStats, lodWindow, cacheSetBounds, cacheSetLimit, cacheSearch, checkFile, verifyFile, checkNow, sourceRelease,
-      cacheDerive, knownSignals, computedPrepare, computedDone, verifyStart;
+      cacheDerive, knownSignals, findNames, computedPrepare, computedDone, verifyStart;
 };
 static Fns F;
 static void bind() {
@@ -87,7 +88,7 @@ static void bind() {
   F.cacheFree = g("cacheFree"); F.cacheStats = g("cacheStats"); F.lodWindow = g("lodWindow");
   F.cacheSetBounds = g("cacheSetBounds"); F.cacheSetLimit = g("cacheSetLimit"); F.cacheSearch = g("cacheSearch");
   F.checkFile = g("checkFile"); F.verifyFile = g("verifyFile"); F.checkNow = g("checkNow"); F.sourceRelease = g("sourceRelease");
-  F.cacheDerive = g("cacheDerive"); F.knownSignals = g("knownSignals"); F.computedPrepare = g("computedPrepare"); F.computedDone = g("computedDone");
+  F.cacheDerive = g("cacheDerive"); F.knownSignals = g("knownSignals"); F.findNames = g("findNames"); F.computedPrepare = g("computedPrepare"); F.computedDone = g("computedDone");
   F.verifyStart = g("verifyStart");
 }
 // One call; a thrown error (the thread's pending exception) comes back in err, the value is then undefined.
@@ -153,6 +154,7 @@ struct Reply {
   bool noMs = false;    // (cancel)
   int verified = -1;    // (lazy FSDB open) 1/0 = the whole-file check had / had not passed when the answer was built
   std::string raw;      // a whole reply line written as is
+  std::string damaged;  // (WCZ) set once a META page has failed its check in this session: the values are unchanged, the file is damaged
 };
 // the prefix of an open error for an FSDB file the converter refuses as a whole (lib/addon/direct_source.cpp.inc)
 static const std::string FILE_REFUSED = "this FSDB file cannot be read directly: ";
@@ -165,7 +167,7 @@ static Reply res(std::string json) { Reply r; r.result = std::move(json); return
 static std::mutex g_wdMu;
 static uint64_t g_wdCount = 0; static bool g_wdSent = false; static std::string g_wdWhy;
 static void wdReset() { std::lock_guard<std::mutex> l(g_wdMu); g_wdCount = 0; g_wdSent = false; g_wdWhy.clear(); }
-extern "C" { typedef void (*wisp_refuse_fn)(const char *, double); void wisp_set_refuse_hook(wisp_refuse_fn f); }
+extern "C" { typedef void (*wisp_refuse_fn)(const char *, double); void wisp_set_refuse_hook(wisp_refuse_fn f); const char *wisp_meta_damage(); }
 static void onRefuse(const char *why, double msAfterOpen) {
   std::lock_guard<std::mutex> l(g_wdMu);
   if (g_wdSent) return;
@@ -199,6 +201,7 @@ static void emitReplyOne(const Value &id, const Reply &r, double ms) {
   }
   o += "\"result\":"; o += r.result;
   if (r.verified >= 0) o += r.verified ? ",\"verified\":true" : ",\"verified\":false";
+  if (!r.damaged.empty()) { o += ",\"damaged\":"; js::jstr(o, r.damaged); }
   if (!r.noMs) { o += ",\"ms\":"; js::jnum(o, js::toFixed(ms, 3)); }
   if (!r.bin.empty()) { o += ",\"binLength\":"; js::jnum(o, (double)r.bin.size()); }
   o += '}';
@@ -267,6 +270,7 @@ struct FileState {
   std::unordered_map<double, std::vector<double>> members;
   // the hierarchy's signal ids, built on first use
   bool knownBuilt = false;
+  std::string knownErr;  // the known-id pass met a damaged part of the file: every id request fails with it
   std::vector<uint8_t> known;
   // rows that keep answering an error
   std::unordered_map<int64_t, std::string> sticky;
@@ -298,13 +302,12 @@ static void closeFile() {
 }
 
 // ================================================================ hierarchy
-// The scopes the hierarchy leaves out, by exact name, with everything under them: the class-object roots and the
-// class structure under them, and the converter's own scope for value IDs no declaration names. Every other scope
-// is listed, a `$` name too (tools name unnamed blocks that way). The library's knownSignals uses the same names
-// (lib/addon/known_ids.cpp.inc).
-static bool dollar(const std::string &n) {
-  return n == "$object_root" || n == "$trans_root" || n == "$hidden_class" || n == "$unreferenced_value_ids";
-}
+// The scopes the hierarchy leaves out, by exact name, with everything under them: the transaction root, the class
+// structure, and the converter's own scope for value IDs no declaration names. Every other scope is listed, a `$`
+// name too (tools name unnamed blocks that way), and so is the class-object root `$object_root` with its object
+// scopes and their members, at any depth (a `$hidden_class` under it stays out). The names are in one place,
+// lib/addon/reserved_scopes.h, which the library's knownSignals and findNames use too.
+static bool dollar(const std::string &n) { return reservedScopeName(n); }
 
 // Merge scope objects into a list: the reserved scopes (dollar) left out, a repeated name joins the first one's members.
 struct ScopeList {
@@ -332,10 +335,11 @@ static std::vector<double> membersOf(double idx) {
   if (it != g_f.members.end() && !it->second.empty()) return it->second;
   return {idx};
 }
-// getScopeChildren pages of one scope: until totalReturned is 0 or remainingItems <= 0, at most 256 pages
+// getScopeChildren pages of one scope: until totalReturned is 0 or remainingItems <= 0 (every page: a scope with
+// more than 256 x 1024 children is listed whole; the old cap of 256 pages left the rest out)
 template <class F> static void childPages(const Value &idx, F &&each) {
   double start = 0;
-  for (int page = 0; page < 256; page++) {
+  for (;;) {
     Value r = lib::call(lib::F.getScopeChildren, {idx, N(start)});
     if (r.type() != T::Obj) return;
     Value a = js::get(r, "scopes");
@@ -375,7 +379,7 @@ static std::string varName(const std::string &name, double width, double msb, do
   return name;
 }
 
-static void readVarsInto(const Value &path, double idx, Holder &root) {
+static std::string readVarsInto(const Value &path, double idx, Holder &root) {  // "" or the library's error
   std::vector<Holder *> stack{&root};
   int ignored = 0;
   Value onVar = lib::Fn([&](const Napi::CallbackInfo &i) {
@@ -440,7 +444,8 @@ static void readVarsInto(const Value &path, double idx, Holder &root) {
     return Value();
   });
   Value noop = lib::Fn([](const Napi::CallbackInfo &) { return Value(); });  // (the two placeholder callbacks before onSkipped)
-  lib::call(lib::F.readVars, {path, N(idx), onVar, onBegin, onEnd, noop, noop, onSkipped});
+  std::string e; lib::call(lib::F.readVars, {path, N(idx), onVar, onBegin, onEnd, noop, noop, onSkipped}, &e);
+  return e;
 }
 
 static Reply cmdChildren(const Value &req) {
@@ -452,7 +457,7 @@ static Reply cmdChildren(const Value &req) {
   Holder root;
   if (idxV.type() == T::Num) {
     for (double m : mem) childPages(N(m), [&](const Value &sc) { kids.add(sc); });
-    for (double m : mem) readVarsInto(path, m, root);
+    for (double m : mem) { const std::string e = readVarsInto(path, m, root); if (!e.empty()) return err(e); }  // (a damaged part: the request fails, nothing partial)
   } else {
     childPages(idxV, [&](const Value &sc) { kids.add(sc); });
   }
@@ -463,9 +468,17 @@ static Reply cmdChildren(const Value &req) {
   return res("{\"scopes\":" + sc + ",\"vars\":" + vs + "}");
 }
 
-// The hierarchy's signal ids: every var under the top scopes, `$` scopes and their subtrees left out.
-// the ids a value request may name: every signal a var lists under the non-$ scopes (the library's knownSignals: one
-// pass over its tables; WISP_KNOWN_WALK=1 walks the scopes through the hierarchy calls instead, as before, for tests)
+// The test settings WISP_KNOWN_CHECK and WISP_KNOWN_WALK (helper/tests/check.sh 12, 14, 16) are compiled in only with
+// -DWISP_TEST_HOOKS (build.sh's wisp-helper-test); the shipped wisp-helper ignores them.
+static const char *testSetting(const char *n) {
+#ifdef WISP_TEST_HOOKS
+  return getenv(n);
+#else
+  (void)n; return nullptr;
+#endif
+}
+// The scope walk (tests, and files the library's pass does not answer for): every signal a var lists under the listed
+// scopes, through the hierarchy calls; the reserved scopes (dollar) and their subtrees left out.
 static void buildKnownWalk() {
   g_f.known.assign((size_t)g_f.nSignals + 1, 0);
   std::vector<double> todo;
@@ -496,17 +509,28 @@ static void buildKnownWalk() {
     });
   }
 }
+// The ids a value request may name: every stored signal id, except an id that a var names under a reserved scope (the
+// library's knownSignals in its stored mode: only the reserved subtrees are walked). An id named both under a reserved
+// scope and outside one is left out.
 static void buildKnown() {
   if (g_f.knownBuilt) return;
   g_f.knownBuilt = true;
-  if (const char *w = getenv("WISP_KNOWN_WALK")) if (!strcmp(w, "1")) { buildKnownWalk(); return; }
-  Value k = lib::call(lib::F.knownSignals, {N((double)g_f.nSignals)});
+  if (const char *w = testSetting("WISP_KNOWN_WALK")) if (!strcmp(w, "1")) { buildKnownWalk(); return; }
+  std::string ke; Value k = lib::call(lib::F.knownSignals, {N((double)g_f.nSignals), Napi::Boolean::New(Napi::Env(), true)}, &ke);
+  if (!ke.empty()) { g_f.knownErr = ke; g_f.known.assign((size_t)g_f.nSignals + 1, 0); return; }  // a damaged META page
   if (!(k.type() == T::Typed && k.p->s.size() == (size_t)g_f.nSignals + 1)) { buildKnownWalk(); return; }
   g_f.known.assign(k.p->s.begin(), k.p->s.end());
-  if (const char *c = getenv("WISP_KNOWN_CHECK")) if (!strcmp(c, "1")) {  // tests: both ways, every id compared (stderr)
-    const std::vector<uint8_t> fast = g_f.known; buildKnownWalk(); size_t diff = 0, n1 = 0;
-    for (size_t i = 0; i < fast.size(); i++) { diff += fast[i] != g_f.known[i]; n1 += g_f.known[i] != 0; }
-    fprintf(stderr, "wisp-helper: known ids: %zu of %zu, native vs walk differ at %zu\n", n1, fast.size(), diff);
+  if (const char *c = testSetting("WISP_KNOWN_CHECK")) if (!strcmp(c, "1")) {
+    // tests: the library's full pass (every signal a var lists under the listed scopes) against the scope walk, every id
+    // compared (stderr); the stored table stays in use
+    const std::vector<uint8_t> stored = g_f.known; std::string fe; Value f = lib::call(lib::F.knownSignals, {N((double)g_f.nSignals)}, &fe);
+    std::vector<uint8_t> full; if (fe.empty() && f.type() == T::Typed) full.assign(f.p->s.begin(), f.p->s.end());
+    buildKnownWalk(); size_t diff = full.size() == g_f.known.size() ? 0 : g_f.known.size(), n1 = 0, onlyStored = 0, onlyFull = 0;
+    for (size_t i = 0; i < full.size() && i < g_f.known.size(); i++) { diff += full[i] != g_f.known[i]; n1 += g_f.known[i] != 0; }
+    for (size_t i = 0; i < full.size() && i < stored.size(); i++) { onlyStored += stored[i] && !full[i]; onlyFull += !stored[i] && full[i]; }
+    fprintf(stderr, "wisp-helper: known ids: %zu of %zu, native vs walk differ at %zu\n", n1, g_f.known.size(), diff);
+    fprintf(stderr, "wisp-helper: stored table: %zu ids known only here (no var outside the reserved scopes), %zu known only by the pass\n", onlyStored, onlyFull);
+    g_f.known = stored;
   }
 }
 
@@ -521,11 +545,13 @@ static bool idOk(const Value &v, int64_t &id) {
   id = (int64_t)d;
   return true;
 }
+// "unknown signal #id", or the damage the known-id pass met
+static std::string unknownSig(const Value &v) { return g_f.knownErr.empty() ? "unknown signal #" + js::String(v) : g_f.knownErr; }
 static bool idsOk(const Value &arr, std::vector<int64_t> &ids, std::string &e) {
   if (arr.type() != T::Arr) { e = "signal ids must be an array"; return false; }
   for (size_t i = 0; i < js::len(arr); i++) {
     int64_t id;
-    if (!idOk(js::at(arr, i), id)) { e = "unknown signal #" + js::String(js::at(arr, i)); return false; }
+    if (!idOk(js::at(arr, i), id)) { e = unknownSig(js::at(arr, i)); return false; }
     ids.push_back(id);
   }
   return true;
@@ -594,7 +620,11 @@ static void setBounds(double W) {
   libBounds(b.cap, b.hard);
   lib::call(lib::F.cacheSetLimit, {N(b.held)});  // (one process-wide rows-held limit)
 }
-static double rssBytes() {  // (as the library measures it)
+// The memory the bounds count: on Linux resident pages less the file-backed ones (statm resident - shared), as the
+// library measures it. A mapped file's pages (the dump or the WCZ file read in place) are clean and the kernel can drop
+// them, so they are not counted; stats boundKB shows this measure, rssKB the whole resident size. On macOS: the task's
+// resident size (mapped files included).
+static double rssBytes() {
 #if defined(__APPLE__)
   // (macOS has no /proc: the task's resident size from the kernel, the counterpart of statm's resident pages)
   mach_task_basic_info_data_t ti; mach_msg_type_number_t cnt = MACH_TASK_BASIC_INFO_COUNT;
@@ -602,10 +632,10 @@ static double rssBytes() {  // (as the library measures it)
 #else
   FILE *f = fopen("/proc/self/statm", "r");
   if (!f) return 0;
-  unsigned long size = 0, res = 0;
-  const int n = fscanf(f, "%lu %lu", &size, &res);
+  unsigned long size = 0, res = 0, shared = 0;
+  const int n = fscanf(f, "%lu %lu %lu", &size, &res, &shared);
   fclose(f);
-  return n == 2 ? (double)res * (double)sysconf(_SC_PAGESIZE) : 0;
+  return n == 3 ? (double)(res > shared ? res - shared : 0) * (double)sysconf(_SC_PAGESIZE) : 0;
 #endif
 }
 // The floor of the inner bound: the RSS right after the open + WISP_RSS_HEADROOM_MB (default 16, may be
@@ -1183,7 +1213,7 @@ static Reply cmdWindow(const Value &req) {
     const Value ent = js::at(sigs, i);
     const Value idv = ent.type() == T::Obj || ent.type() == T::Arr ? js::get(ent, "signalId") : ent;
     int64_t id;
-    if (!idOk(idv, id)) return err("unknown signal #" + js::String(idv));
+    if (!idOk(idv, id)) return err(unknownSig(idv));
     ids.push_back(id);
   }
   double t0, t1;
@@ -1696,7 +1726,7 @@ static Reply cmdEdge(const Value &req) {
   }
   int64_t id;
   const Value idv = js::get(req, "signalId");
-  if (!idOk(idv, id)) return err("unknown signal #" + js::String(idv));
+  if (!idOk(idv, id)) return err(unknownSig(idv));
   const int dir = js::Number(js::get(req, "dir")) < 0 ? -1 : 1;
   if (overMemory(e)) return err(e);
   return gapRerun(t, dir, [&](double from) { return edgeOnce(id, from, dir, kind); });
@@ -1707,6 +1737,43 @@ static bool searchValueOk(const Value &v) {
   for (char c : v.p->s) if (!strchr("01xXzZ?", c) || !c) return false;
   return true;
 }
+// findNames {scopeOffsetIdx?, pattern, match?: "substring" (default) | "glob", limit?: 1..100000 (default 1000)}
+// -> {names: [{path, signalId}], scanned, truncated}: the variables under the scope (default: every top scope) whose full
+// dotted path matches, in hierarchy order (the library's findNames: one pass, a cancel check every 4096 names).
+// signalId null: a var that is not stored. A cancel ends it with "cancelled". WCZ files only in this build.
+static Reply cmdFindNames(const Value &req) {
+  const Value pv = js::get(req, "pattern");
+  if (pv.type() != T::Str || pv.p->s.empty()) return err("findNames needs a pattern (a non-empty string)");
+  const Value mv = js::get(req, "match");
+  const std::string m = mv.type() == T::Str ? mv.p->s : "substring";
+  if (mv.type() != T::Str && mv.type() != T::Undef) return err("findNames: match must be \"substring\" or \"glob\"");
+  if (m != "substring" && m != "glob") return err("findNames: match must be \"substring\" or \"glob\"");
+  double lim = 1000; const Value lv = js::get(req, "limit");
+  if (lv.type() == T::Num) lim = lv.p->n; else if (lv.type() != T::Undef) return err("findNames: limit must be a number");
+  if (!(lim >= 1 && lim <= 100000) || lim != std::floor(lim)) return err("findNames: limit must be a whole number from 1 to 100000");
+  double sc = -1; const Value sv = js::get(req, "scopeOffsetIdx");
+  if (sv.type() == T::Num) { sc = sv.p->n; if (!(sc >= 0) || sc != std::floor(sc)) return err("findNames: no such scope"); }
+  else if (sv.type() != T::Undef) return err("findNames: scopeOffsetIdx must be a number");
+  Value stop = lib::Fn([](const Napi::CallbackInfo &) -> Value { return Napi::Boolean::New(Napi::Env(), g_cancelRun.load(std::memory_order_relaxed)); });
+  std::string e;
+  Value r = lib::call(lib::F.findNames, {N(sc), S(pv.p->s), Napi::Boolean::New(Napi::Env(), m == "glob"), N(lim), stop}, &e);
+  if (!e.empty()) return err(e);
+  if (g_cancelRun.load()) { Reply c; c.ok = false; c.error = "cancelled"; return c; }
+  if (r.type() != T::Obj) return err("findNames: this build answers it for WCZ files only");
+  const std::string names = js::String(js::get(r, "names")); const Value sig = js::get(r, "sig");
+  const size_t n = (size_t)js::Number(js::get(r, "n"));
+  std::string o = "{\"names\":[";
+  size_t at = 0;
+  for (size_t i = 0; i < n; i++) {
+    const size_t z = names.find('\0', at); const std::string p = names.substr(at, z == std::string::npos ? std::string::npos : z - at); at = z == std::string::npos ? names.size() : z + 1;
+    double id = 0; if (sig.type() == T::Typed && (i + 1) * 8 <= sig.p->s.size()) memcpy(&id, sig.p->s.data() + i * 8, 8);
+    if (i) o += ',';
+    o += "{\"path\":"; js::jstr(o, p); o += ",\"signalId\":"; if (id > 0) js::jnum(o, id); else o += "null"; o += '}';
+  }
+  o += "],\"scanned\":"; js::jnum(o, js::Number(js::get(r, "scanned")));
+  o += ",\"truncated\":"; o += js::truthy(js::get(r, "truncated")) ? "true" : "false";
+  return res(o + "}");
+}
 static Reply cmdSearch(const Value &req) {
   double t;
   std::string e;
@@ -1715,7 +1782,7 @@ static Reply cmdSearch(const Value &req) {
   if (!searchValueOk(val)) return err("bad search value " + js::String(val));
   int64_t id;
   const Value idv = js::get(req, "signalId");
-  if (!idOk(idv, id)) return err("unknown signal #" + js::String(idv));
+  if (!idOk(idv, id)) return err(unknownSig(idv));
   const Value wc = js::get(req, "wildcard");
   if (!js::nullish(wc) && !(wc.type() == T::Str && wc.p->s == "?")) return err("bad wildcard " + js::String(wc) + " (only '?')");
   const int dir = js::Number(js::get(req, "dir")) < 0 ? -1 : 1;
@@ -1800,6 +1867,7 @@ static Reply cmdStats(const Value &) {
   o += ",\"workers\":"; js::jnum(o, g_set.workers);
   o += ",\"open\":"; o += g_f.open ? "true" : "false";
   o += ",\"rssKB\":"; js::jnum(o, rssKB());
+  o += ",\"boundKB\":"; js::jnum(o, std::round(rssBytes() / 1024));  // (what the memory bounds count: resident less file-backed on Linux)
   o += ",\"idleReleases\":"; js::jnum(o, (double)g_idleReleases);
   o += ",\"idleChecks\":"; js::jnum(o, (double)g_idleChecks);
   o += ",\"memoryBound\":{\"innerMB\":"; js::jnum(o, std::round(g_bounds.inner / 1e6));
@@ -1818,6 +1886,8 @@ static Reply cmdStats(const Value &) {
     if (!js::undef(js::get(info, "check"))) {  // a file read directly: the whole-file check
       o += ",\"check\":"; js::jval(o, js::get(info, "check")); o += ",\"checkMs\":"; js::jval(o, js::get(info, "checkMs"));
       o += ",\"checkCpuMs\":"; js::jval(o, js::get(info, "checkCpuMs")); o += ",\"checkThreads\":"; js::jval(o, js::get(info, "checkThreads"));
+      o += ",\"checkPageDrops\":"; js::jval(o, js::get(info, "checkPageDrops"));
+      o += ",\"memoryGiveBacks\":"; js::jval(o, js::get(info, "memoryGiveBacks"));
       o += ",\"checkDone\":"; js::jval(o, js::get(info, "checkDone")); o += ",\"checkStart\":"; js::jval(o, js::get(info, "checkStart"));
       o += ",\"portLinks\":"; js::jval(o, js::get(info, "portLinks")); o += ",\"fullScope\":"; js::jval(o, js::get(info, "fullScope"));
       o += ",\"forceLog\":"; js::jval(o, js::get(info, "forceLog"));
@@ -1836,7 +1906,7 @@ static Reply cmdStats(const Value &) {
 // ================================================================ dispatch
 static const std::unordered_set<std::string> kKnown = {"open", "children", "close", "cancel", "window", "count", "valueAt", "edge", "search",
                                                        "free", "stats", "signals", "aliasHints", "derive", "searchAll", "searchText",
-                                                       "clockVerify", "clockInfo", "warm", "verify"};
+                                                       "clockVerify", "clockInfo", "warm", "verify", "findNames"};
 
 // ================================================================ derive (derived signals)
 // derive {expr} -> {signalId, width, count, bits, xz, operands, materialized}: a signal computed from stored ones,
@@ -2069,6 +2139,7 @@ static Reply dispatch(const Value &req) {
   if (cmd == "stats") return cmdStats(req);
   if (!g_f.open) return err("no file open");
   if (cmd == "children") return cmdChildren(req);
+  if (cmd == "findNames") return cmdFindNames(req);
   if (cmd == "verify") {  // the whole-file check on demand: {ok, error?, ms}; a refusal has code fileRefused
     if (js::Number(js::get(lib::call(lib::F.checkNow, {}), "state")) == 4) holdBoundsForCheck();  // (a deferred check starts here)
     const Value v = lib::call(lib::F.verifyFile, {});
@@ -2396,6 +2467,7 @@ int main(int argc, char **argv) {
         // sticky errors of a completed request are remembered (a cancelled one, or one refused whole, remembers nothing)
         if (!cancelled && r.ok && g_f.open) for (auto &p : g_f.pendSticky) g_f.sticky[p.first] = p.second;
         g_f.pendSticky.clear();
+        if (!cancelled && r.ok && r.raw.empty() && g_f.open) r.damaged = wisp_meta_damage();  // once a META page failed: every later successful reply says so
         if (cancelled) cancelledLine(it->id);
         else emitReply(it->id, r, ms);
         break;

@@ -3,6 +3,7 @@
 #pragma once
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
@@ -14,6 +15,8 @@
 //   ENC_WORDS_XOR  word pairs, each XOR the previous value (ENC_WORDS_XOR_ALT reads the same way)
 //   ENC_PLANES   byte-packed value plane then unknown plane (unknown plane omitted when unchanged)
 //   ENC_PLANES_XOR  ENC_PLANES with each plane XOR the previous event's (zero at stream start)
+//   ENC_OBJECT   prefix byte of a class-object member stream: an ENC_DIRECT or ENC_WORDS header follows, and each event
+//                has one byte after its time delta, which must be 0
 // WCZ_FSDB_MUTANT_PLANES_ABSOLUTE: test-only red mutant (reads ENC_PLANES_XOR as absolute planes).
 #ifdef WCZ_FSDB_MUTANT_PLANES_ABSOLUTE
 #define WCZ_FSDB_PLANES_XOR 0
@@ -29,6 +32,16 @@
 //   -DWCZ_FSDB_PLANES_WIDE_XOR=1            development only: wide (>33) ENC_PLANES read as ENC_PLANES_XOR;
 //                                           it did not match the reference decode and is kept only as a test arm
 // The converter's streamRefusal uses the same limit.
+// RUN_PLAN_TEST_OBJECT=nobyte|byte1 (test build only, RUN_PLAN_TEST_HOOKS): red mutants. nobyte: ENC_OBJECT events read
+// without their per-event byte; byte1: every ENC_OBJECT per-event byte read as 1.
+#ifdef RUN_PLAN_TEST_HOOKS
+inline const char* wcz_fsdb_object_mutant() { const char* e = std::getenv("RUN_PLAN_TEST_OBJECT"); return e ? e : ""; }
+#define WCZ_FSDB_MUTANT_OBJECT_NOBYTE (std::strcmp(wcz_fsdb_object_mutant(), "nobyte") == 0)
+#define WCZ_FSDB_MUTANT_OBJECT_BYTE1 (std::strcmp(wcz_fsdb_object_mutant(), "byte1") == 0)
+#else
+#define WCZ_FSDB_MUTANT_OBJECT_NOBYTE false
+#define WCZ_FSDB_MUTANT_OBJECT_BYTE1 false
+#endif
 #ifndef WCZ_FSDB_PLANES_MAX_BITS
 #define WCZ_FSDB_PLANES_MAX_BITS 16777216
 #endif
@@ -36,7 +49,7 @@
 #define WCZ_FSDB_PLANES_WIDE_XOR 0
 #endif
 namespace fsdbraw {
-enum : unsigned { ENC_SCALAR=0, ENC_DIRECT=4, ENC_WORDS_ALT=5, ENC_WORDS=10, ENC_PLANES=11, ENC_WORDS_XOR_ALT=24, ENC_WORDS_XOR=25, ENC_PLANES_XOR=26 };
+enum : unsigned { ENC_SCALAR=0, ENC_DIRECT=4, ENC_WORDS_ALT=5, ENC_WORDS=10, ENC_PLANES=11, ENC_WORDS_XOR_ALT=24, ENC_WORDS_XOR=25, ENC_PLANES_XOR=26, ENC_OBJECT=40 };
 struct ValueError:std::runtime_error{using std::runtime_error::runtime_error;};
 struct ValueStats{size_t consumed=0;uint64_t count=0,first=0,last=0;};
 namespace value_detail {
@@ -113,6 +126,8 @@ ValueStats decode_values_reader(Reader& cursor,uint32_t bits,
  const size_t initial_position=cursor.position;
  require(bits&&bits<=16u*1024u*1024u,"VC width outside limit");require(raw_time_deltas?table.empty():(!table.empty()&&table[0]==0),"invalid native delta dictionary/time mode");
  uint8_t kind=cursor.byte();
+ const bool object=kind==ENC_OBJECT;
+ if(object){kind=cursor.byte();require(kind==ENC_DIRECT||kind==ENC_WORDS,"unsupported object stream header");}
  // Encodings: see the codec list at the top of this file (ENC_WORDS_ALT reads as ENC_WORDS, ENC_WORDS_XOR_ALT as ENC_WORDS_XOR).
  require(codec_ok(kind),"unsupported stream header");
  if(kind==ENC_SCALAR)require(bits==1,"scalar VC width mismatch");
@@ -151,6 +166,7 @@ ValueStats decode_values_reader(Reader& cursor,uint32_t bits,
   }else{
    require(!(flag&~uint8_t(kind==ENC_DIRECT?0x30:0x38)),"unsupported bus clock/sequence/mask mode");
    uint64_t step=delta(cursor,flag,table,raw_time_deltas);require(step<=std::numeric_limits<uint64_t>::max()-time,"VC timestamp overflow");time+=step;
+   if(object&&!WCZ_FSDB_MUTANT_OBJECT_NOBYTE){const uint8_t e=cursor.byte();require(e==0&&!WCZ_FSDB_MUTANT_OBJECT_BYTE1,"object stream event byte not zero");}
    if(kind==ENC_DIRECT)direct_planes(cursor,bits,planes.data(),bytes);
    else if(kind==ENC_PLANES||kind==ENC_PLANES_XOR){
     // Byte-packed value plane, then unknown plane (omitted when the unknown-plane-unchanged flag is set).

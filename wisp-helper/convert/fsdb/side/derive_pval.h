@@ -9,30 +9,45 @@
 #include <cstdint>
 #include <cstring>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace dblk {
 
 class PV {
-  uint32_t w_ = 0;
+  uint32_t w_ = 0, cap_ = 0;         // cap_: words held at big_
   uint64_t in_[2] = {0, 0};          // w <= 64: plane a = in_[0], plane b = in_[1]
-  std::vector<uint64_t> big_;        // w > 64: plane a = words [0, n), plane b = words [n, 2n)
+  uint64_t *big_ = nullptr;          // w > 64: plane a = words [0, n), plane b = words [n, 2n)
+  void room(size_t need) { if (cap_ < need) { delete[] big_; big_ = nullptr; cap_ = 0; big_ = new uint64_t[need]; cap_ = (uint32_t)need; } }
 public:
   PV() = default;
   explicit PV(size_t w) { resize(w); }
+  // the evaluator copies and moves values at every step: a move hands over the word array, a copy of a value of up to
+  // 64 bits copies only its inline words
+  PV(const PV &o) : w_(o.w_), in_{o.in_[0], o.in_[1]} { if (!o.small()) { const size_t n = 2 * o.nw(); room(n); memcpy(big_, o.big_, 8 * n); } }
+  PV(PV &&o) noexcept : w_(o.w_), cap_(o.cap_), in_{o.in_[0], o.in_[1]}, big_(o.big_) { o.big_ = nullptr; o.cap_ = 0; }
+  PV &operator=(const PV &o) {
+    if (this != &o) { w_ = o.w_; in_[0] = o.in_[0]; in_[1] = o.in_[1]; if (!o.small()) { const size_t n = 2 * o.nw(); room(n); memcpy(big_, o.big_, 8 * n); } }
+    return *this;
+  }
+  PV &operator=(PV &&o) noexcept {
+    if (this != &o) { w_ = o.w_; in_[0] = o.in_[0]; in_[1] = o.in_[1]; std::swap(big_, o.big_); std::swap(cap_, o.cap_); }
+    return *this;
+  }
+  ~PV() { delete[] big_; }
   static size_t words(size_t w) { return (w + 63) / 64; }
   size_t width() const { return w_; }
   size_t size() const { return w_; }
   size_t nw() const { return words(w_); }
   bool small() const { return w_ <= 64; }
-  uint64_t *A() { return small() ? &in_[0] : big_.data(); }
-  uint64_t *B() { return small() ? &in_[1] : big_.data() + nw(); }
-  const uint64_t *A() const { return small() ? &in_[0] : big_.data(); }
-  const uint64_t *B() const { return small() ? &in_[1] : big_.data() + nw(); }
+  uint64_t *A() { return small() ? &in_[0] : big_; }
+  uint64_t *B() { return small() ? &in_[1] : big_ + nw(); }
+  const uint64_t *A() const { return small() ? &in_[0] : big_; }
+  const uint64_t *B() const { return small() ? &in_[1] : big_ + nw(); }
   // width w, every bit 0
   void resize(size_t w) {
     w_ = (uint32_t)w; in_[0] = in_[1] = 0;
-    if (w > 64) big_.assign(2 * words(w), 0); else if (!big_.empty()) big_.clear();
+    if (w > 64) { const size_t n = 2 * words(w); room(n); memset(big_, 0, 8 * n); }
   }
   uint64_t topMask() const { const unsigned r = w_ & 63; return r ? (~uint64_t(0) >> (64 - r)) : ~uint64_t(0); }
   // clear the bits at or above w in both planes (after a word operation)

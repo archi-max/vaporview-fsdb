@@ -85,7 +85,7 @@ module.exports = D.suite({
     ed.selection = new vscode.Selection(15, 4, 15, 4);
     await until(async () => (await D.session()).scope === 'dbg_top.u0', 'Locals follow the cursor into counter');
     vars = (await D.custom('variables', { variablesReference: 1 })).variables;
-    // The VCS twins (dbg.vcs.fsdb/.wcz) hold no parameters: that simulation dumped without them, so STEP (a parameter in
+    // The VCS twins (dbg.sim.fsdb/.wcz) hold no parameters: that simulation dumped without them, so STEP (a parameter in
     // the VCD) is not a signal of the dump there. Every dumped signal must still be listed.
     const fmt = require('./helpers.cjs').format;
     assert.deepStrictEqual(vars.map((v) => v.name).sort(), [...(fmt === 'vcd' ? ['STEP'] : []), 'clk', 'cnt', 'en', 'next', 'rst', 'wrap']);

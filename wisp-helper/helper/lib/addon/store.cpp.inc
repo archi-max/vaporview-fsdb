@@ -432,6 +432,8 @@ static void normalizeStore(SigStore *s, bool initialX) {
 // Both are set from JS (cacheSetBounds); 0 = no bound.
 static size_t g_signalCap = 0;
 static size_t g_rssHard = 0;
+// (Linux: resident less file-backed pages, statm resident - shared: a mapped file's clean pages are not counted;
+// macOS: the task's resident size, mapped files included)
 static size_t processRss() {
 #if defined(__APPLE__)
   // (macOS has no /proc: the task's resident size from the kernel, the counterpart of statm's resident pages)
@@ -440,10 +442,10 @@ static size_t processRss() {
 #else
   FILE *f = fopen("/proc/self/statm", "r");
   if (!f) return 0;
-  unsigned long size = 0, res = 0;
-  const int n = fscanf(f, "%lu %lu", &size, &res);
+  unsigned long size = 0, res = 0, shared = 0;
+  const int n = fscanf(f, "%lu %lu %lu", &size, &res, &shared);
   fclose(f);
-  return n == 2 ? (size_t)res * (size_t)sysconf(_SC_PAGESIZE) : 0;
+  return n == 3 ? (size_t)(res > shared ? res - shared : 0) * (size_t)sysconf(_SC_PAGESIZE) : 0;
 #endif
 }
 static std::string capError(size_t cap) { return "signal larger than " + std::to_string(cap >> 20) + " MB (worker store limit)"; }

@@ -100,6 +100,8 @@
  "traceKindNone": "No driver found",
  "traceActivation": "%1$@ at %2$@, inputs sampled at %3$@",
  "traceSince": "value since %@",
+ "traceIteration": "in loop iteration %@",
+ "traceEarlierIterations": "earlier iterations (%@) not shown",
  "traceTakenThen": "then",
  "traceTakenElse": "else",
  "traceTakenDefault": "default",

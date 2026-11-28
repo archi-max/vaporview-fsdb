@@ -318,6 +318,10 @@ struct Elem {
     std::string array;            // relative name of the unpacked array
     std::unique_ptr<Expr> index;  // its index expression
     int64_t width = 0, lo = 0, hi = 0;
+    // vscode-port: a multi-dimensional array's element a[i][j]...: the further indices, outer to
+    // inner, each with its dimension's range (the dump names the element a[i][j]).
+    std::vector<std::unique_ptr<Expr>> more;
+    std::vector<int64_t> moreLo, moreHi;
 };
 struct Opaque {
     std::string src, kind, why;
@@ -993,6 +997,48 @@ private:
             case ExpressionKind::ElementSelect: {
                 auto& es = e.as<ElementSelectExpression>();
                 auto& vt = es.value().type->getCanonicalType();
+                if (vt.isUnpackedArray() && es.value().kind == ExpressionKind::ElementSelect &&
+                    !e.type->getCanonicalType().isUnpackedArray()) {
+                    // vscode-port: an element of a multi-dimensional array, a[i][j]: the selects
+                    // down to the array, first index outermost; one element (the dump names it a[i][j]).
+                    std::vector<const ElementSelectExpression*> chain{&es};
+                    const Expression* cur = &es.value();
+                    while (cur->kind == ExpressionKind::ElementSelect &&
+                           cur->as<ElementSelectExpression>().value().type->getCanonicalType().isUnpackedArray()) {
+                        chain.push_back(&cur->as<ElementSelectExpression>());
+                        cur = &chain.back()->value();
+                    }
+                    if (cur->kind != ExpressionKind::NamedValue && cur->kind != ExpressionKind::HierarchicalValue)
+                        return win;
+                    for (auto c : chain)
+                        if (!c->value().type->getCanonicalType().hasFixedRange())
+                            return win;
+                    auto& vsym = cur->kind == ExpressionKind::NamedValue
+                                     ? cur->as<NamedValueExpression>().symbol
+                                     : throughModport(cur->as<HierarchicalValueExpression>().symbol);
+                    Elem el;
+                    el.array = cur->kind == ExpressionKind::NamedValue ? relName(vsym)
+                                                                       : "$abs:" + vsym.getHierarchicalPath();
+                    auto first = chain.back();
+                    el.index = lower(first->selector());
+                    auto r0 = first->value().type->getCanonicalType().getFixedRange();
+                    el.lo = r0.lower();
+                    el.hi = r0.upper();
+                    for (size_t k = chain.size() - 1; k-- > 0;) {
+                        el.more.push_back(lower(chain[k]->selector()));
+                        auto rk = chain[k]->value().type->getCanonicalType().getFixedRange();
+                        el.moreLo.push_back(rk.lower());
+                        el.moreHi.push_back(rk.upper());
+                    }
+                    el.width = e.type->getBitWidth();
+                    out.elems.push_back(std::move(el));
+                    win.tok = "_E" + std::to_string(out.elems.size() - 1) + "_";
+                    win.tokWidth = e.type->getBitWidth();
+                    win.constOff = 0;
+                    win.width = win.tokWidth;
+                    win.ok = true;
+                    return win;
+                }
                 if (vt.isUnpackedArray()) {
                     // An unpacked element: its own leaf (the dump names it arr[k]).
                     if (es.value().kind != ExpressionKind::NamedValue &&
@@ -1331,6 +1377,7 @@ private:
                 w.writeValue(el.lo);
                 w.writeProperty("hi");
                 w.writeValue(el.hi);
+                writeMore(w, el);
                 w.endObject();
             }
             w.endArray();
@@ -1369,6 +1416,25 @@ private:
         w.endObject();
     }
     void writeExpr(JsonWriter& w, const Expression& e) { writeExpr(w, *lower(e)); }
+
+    // (a multi-dimensional element's further indices: [{index, lo, hi}], outer to inner)
+    void writeMore(JsonWriter& w, const Elem& el) const {
+        if (el.more.empty())
+            return;
+        w.writeProperty("more");
+        w.startArray();
+        for (size_t k = 0; k < el.more.size(); k++) {
+            w.startObject();
+            w.writeProperty("index");
+            writeExpr(w, *el.more[k]);
+            w.writeProperty("lo");
+            w.writeValue(el.moreLo[k]);
+            w.writeProperty("hi");
+            w.writeValue(el.moreHi[k]);
+            w.endObject();
+        }
+        w.endArray();
+    }
 
     // ---- lvalues ----
     // {name, lsb?, msb?} (a constant window), {name, off: Expr, width} (a variable one),
@@ -1414,6 +1480,13 @@ private:
             writeExpr(w, *el.index);
             w.writeProperty("elemWidth");
             w.writeValue(el.width);
+            if (!el.more.empty()) {
+                w.writeProperty("elemLo");
+                w.writeValue(el.lo);
+                w.writeProperty("elemHi");
+                w.writeValue(el.hi);
+                writeMore(w, el);
+            }
         }
         else {
             w.writeProperty("name");
@@ -1448,6 +1521,16 @@ private:
                 copy.width = el.width;
                 copy.lo = el.lo;
                 copy.hi = el.hi;
+                for (size_t k = 0; k < el.more.size(); k++) {
+                    auto m = std::make_unique<Expr>();
+                    m->text = el.more[k]->text;
+                    m->leaves = el.more[k]->leaves;
+                    m->leafLocs = el.more[k]->leafLocs;
+                    m->width = el.more[k]->width;
+                    copy.more.push_back(std::move(m));
+                    copy.moreLo.push_back(el.moreLo[k]);
+                    copy.moreHi.push_back(el.moreHi[k]);
+                }
                 off.elems.push_back(std::move(copy));
             }
             off.width = 32;
@@ -1493,6 +1576,31 @@ private:
             w.writeValue(int64_t(r.upper()));
             w.writeProperty("elemWidth");
             w.writeValue(int64_t(el ? el->getBitWidth() : 0));
+            // vscode-port: the further unpacked dimensions ([[lo, hi], ...], outer to inner) and the
+            // width of one element a[i][j]... (the dump names those)
+            {
+                const Type* in = el ? &el->getCanonicalType() : nullptr;
+                bool any = false;
+                while (in && in->isUnpackedArray() && in->hasFixedRange()) {
+                    if (!any) {
+                        w.writeProperty("dims");
+                        w.startArray();
+                        any = true;
+                    }
+                    auto rr = in->getFixedRange();
+                    w.startArray();
+                    w.writeValue(int64_t(rr.lower()));
+                    w.writeValue(int64_t(rr.upper()));
+                    w.endArray();
+                    auto next = in->getArrayElementType();
+                    in = next ? &next->getCanonicalType() : nullptr;
+                }
+                if (any) {
+                    w.endArray();
+                    w.writeProperty("leafWidth");
+                    w.writeValue(int64_t(in ? in->getBitWidth() : 0));
+                }
+            }
             w.endObject();
         }
         else if (ct.isIntegral()) {
@@ -1614,6 +1722,116 @@ private:
             w.endObject();
         }
         w.endArray();
+    }
+
+    static constexpr size_t kMaxUnroll = 64;
+    // Whether a for loop unrolls: one loop variable declared in its header with an initializer, the stop
+    // condition and steps reading only it and constants, a body with no break / continue / return that does
+    // not write it; the variable's values per iteration (at most kMaxUnroll).
+    bool unrollFor(const ForLoopStatement& f, const VariableSymbol*& var, std::vector<SVInt>& vals) const {
+        if (f.loopVars.size() != 1 || !f.stopExpr || f.steps.empty())
+            return false;
+        var = f.loopVars[0];
+        auto init = var->getInitializer();
+        if (!init || !var->getType().isIntegral())
+            return false;
+        auto onlyVar = [&](const Expression& e) {
+            bool ok = true;
+            e.visitSymbolReferences([&](const Expression&, const Symbol& sym) {
+                if (&sym != var && sym.kind != SymbolKind::Parameter && sym.kind != SymbolKind::EnumValue &&
+                    sym.kind != SymbolKind::Genvar && sym.kind != SymbolKind::Specparam)
+                    ok = false;
+            });
+            return ok;
+        };
+        if (!isConstTree(*init) || !onlyVar(*f.stopExpr))
+            return false;
+        for (auto st : f.steps)
+            if (!onlyVar(*st))
+                return false;
+        struct Jumps : public ASTVisitor<Jumps, VisitFlags::Statements | VisitFlags::Expressions> {
+            const Symbol* var;
+            bool bad = false;
+            void handle(const BreakStatement&) { bad = true; }
+            void handle(const ContinueStatement&) { bad = true; }
+            void handle(const ReturnStatement&) { bad = true; }
+            void handle(const AssignmentExpression& a) {
+                if (WriteFinder::base(&a.left()) == var)
+                    bad = true;
+                visitDefault(a);
+            }
+        } jumps;
+        jumps.var = var;
+        f.body.visit(jumps);
+        if (jumps.bad)
+            return false;
+        EvalContext ctx(cur ? static_cast<const Symbol&>(cur->body) : comp.getRoot());
+        ctx.pushEmptyFrame();
+        auto iv = init->eval(ctx);
+        if (!iv || !iv.isInteger())
+            return false;
+        ctx.createLocal(var, iv);
+        for (size_t n = 0;; n++) {
+            auto c = f.stopExpr->eval(ctx);
+            if (!c)
+                return false;
+            if (!c.isTrue())
+                break;
+            if (n >= kMaxUnroll)
+                return false;
+            auto cur_ = ctx.findLocal(var);
+            if (!cur_ || !cur_->isInteger())
+                return false;
+            vals.push_back(cur_->integer());
+            for (auto st : f.steps)
+                if (!st->eval(ctx))
+                    return false;
+        }
+        return true;
+    }
+    // `$local:<var> = <value>`: one unrolled iteration's loop variable (located at the loop).
+    void writeLocalSet(JsonWriter& w, const VariableSymbol& var, const SVInt& v, SourceRange where) {
+        auto width = var.getType().getBitWidth();
+        auto bits = v.toString(LiteralBase::Binary, false);
+        if (bits.size() < width)
+            bits = std::string(width - bits.size(), v.isNegative() ? '1' : '0') + bits;
+        else if (bits.size() > width)
+            bits = bits.substr(bits.size() - width);
+        w.startObject();
+        w.writeProperty("k");
+        w.writeValue(std::string_view("asgn"));
+        w.writeProperty("lhs");
+        w.startObject();
+        w.writeProperty("name");
+        w.writeValue("$local:" + std::string(var.name));
+        w.writeProperty("width");
+        w.writeValue(int64_t(width));
+        w.writeProperty("full");
+        w.writeValue(int64_t(width));
+        w.endObject();
+        w.writeProperty("rhs");
+        w.startObject();
+        w.writeProperty("text");
+        w.writeValue(std::to_string(width) + "'b" + bits);
+        w.writeProperty("leaves");
+        w.startArray();
+        w.endArray();
+        w.writeProperty("leafLocs");
+        w.startArray();
+        w.endArray();
+        w.writeProperty("width");
+        w.writeValue(int64_t(width));
+        w.writeProperty("src");
+        w.writeValue(std::string(var.name) + " = " + v.toString(LiteralBase::Decimal, false));
+        w.endObject();
+        w.writeProperty("nb");
+        w.writeValue(false);
+        w.writeProperty("loop");
+        w.writeValue(true);
+        w.writeProperty("src");
+        w.writeValue(std::string(var.name) + " = " + v.toString(LiteralBase::Decimal, false));
+        writeLocProp(w, "loc", where);
+        w.endObject();
     }
 
     void writeStmt(JsonWriter& w, const Statement& s) {
@@ -1765,6 +1983,33 @@ private:
                     w.writeProperty("dflt");
                     writeStmt(w, *c.defaultCase);
                 }
+                break;
+            }
+            case StatementKind::ForLoop: {
+                // A loop with constant bounds (for (int i = 0; i < N; i++), N a parameter) is unrolled: each
+                // iteration sets the loop variable, as a local, then runs the body, so its statements are
+                // re-executed like any other. Otherwise (a bound that is not constant, break / continue /
+                // return, the body writing the variable, too many iterations) it stays opaque.
+                auto& f = s.as<ForLoopStatement>();
+                const VariableSymbol* var = nullptr;
+                std::vector<SVInt> vals;
+                if (!unrollFor(f, var, vals)) {
+                    w.writeProperty("k");
+                    w.writeValue(std::string_view("opaque"));
+                    opq = true;
+                    w.writeProperty("why");
+                    w.writeValue(toString(s.kind));
+                    break;
+                }
+                w.writeProperty("k");
+                w.writeValue(std::string_view("seq"));
+                w.writeProperty("s");
+                w.startArray();
+                for (auto& v : vals) {
+                    writeLocalSet(w, *var, v, f.sourceRange);
+                    writeStmt(w, f.body);
+                }
+                w.endArray();
                 break;
             }
             default:

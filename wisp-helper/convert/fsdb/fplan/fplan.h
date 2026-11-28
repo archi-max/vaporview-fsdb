@@ -26,12 +26,17 @@ struct Options {
   std::vector<uint64_t> select_ids;             //   IDs in file order
   bool accept_derived = true;                   // false = --strict-derived
   bool derived_prefix = false;                  // --derived-prefix: store the stored prefix of reader-computed streams (old behaviour)
+  bool decl = false;                            // --decl F: proven declaration kinds (scope kind, var type, enum tables) into Result::decl
+  bool decl_codes = false;                      // --decl-codes F: every scope and var with its source code, every decoded enum (DIAGNOSTIC listing for the proof compare)
   bool typed = false;                           // --typed F: decode real (field 16) and string (field 19) streams into Result::typed
+  bool late_class = false;                      // --late-class F: class members that start at their instance's creation are carried (Result::late_ok)
   bool ids = false;                             // --ids F: one row per declaration in file order (DIAGNOSTIC id map; no value decode)
   bool port_links = false;                      // link x=0 IDENTITY port copies from the FSDB. OFF by default, opt-in --port-links
   std::string force_log;                        // simulator force log (--force-log F); forced components are never linked
   std::string force_report;                     // --force-report F: one TSV row per force-log target with the match rule that fired
   bool links_file_rule = true;                  // with port links: a port copy with its own stream refuses every link in the file (always on; --no-links-file-rule turns it off only in the test build, FPLAN_TEST_HOOKS)
+  bool own_stream_links = false;                // --own-stream-links: per-net own-stream link rule (no file-wide refusal); the per-name own-stream rule
+  bool own_streams = false;                     // --own-streams-out F: list every value id on a net where a port copy has its own stream (Result::own_streams)
   bool full_scope = false;                      // --full-scope-dump, the producer declares a FULL-SCOPE dump of the linked scopes
   bool emit_text = true;                        // build Result::plan (FSRAWPLAN3 text)
   bool emit_struct = false;                     // build Result::sp (same plan as structs; no text needed)
@@ -106,6 +111,11 @@ struct Result {
   StructPlan sp;                  // filled when Options::emit_struct
   plannames::Names names;         // filled when Options::emit_names
   std::string typed;              // --typed side file text (FSTYPED1), empty unless Options::typed
+  std::string decl, decl_note;    // --decl side file text (FSDECL1) and the report's decl_note, empty unless Options::decl
+  uint64_t decl_set = 0, decl_scopes = 0;
+  std::string decl_codes;         // --decl-codes listing (FSDECLCODES1 body), empty unless Options::decl_codes
+  std::string late_ok;            // --late-class side file body: one "<V line ID> <creation time>" line per carried late class member
+  uint64_t late_ok_vars = 0;
   std::string force_log_bytes; bool force_log_read = false;  // the force log exactly as parsed (the check record hashes these bytes)
   uint64_t typed_vars = 0, typed_rows = 0;
   std::string port_links;         // one-line PORTLINKS summary (stderr), empty unless Options::port_links
@@ -117,6 +127,7 @@ struct Result {
   // (a port copy with its own stream and no usable force log), when a usable force log lists forced nets, or when the port
   // links were not decoded (a force or deposit cannot be ruled out).
   std::string claim_block;
+  std::vector<uint64_t> own_streams;  // --own-streams-out: ids of every member (link pairs + alias table) of a net with an own-stream port copy, ascending
   std::string pl_json_scope, pl_json_force;  // report keys port_links_full_scope / force_log (links ON only)
   std::string ids;                // --ids side file (FSIDS1), empty unless Options::ids
   std::vector<uint64_t> unref_ids;  // class-object layout: value-carrying native IDs no declaration references (ascending)

@@ -35,6 +35,24 @@ export function registerE2EHook(context: vscode.ExtensionContext, getPanel: () =
     await doc.renderSignals(netlistIds, [], undefined, selectLast === true);
     return {ok: true};
   }));
+  // vscode-port: the live NetlistItems (scopes and variables) at these instance paths, for e2e calls
+  // of the netlist's own commands (vaporview.addVariable on an item, Add All in Scope on a scope).
+  context.subscriptions.push(vscode.commands.registerCommand('vaporview.e2e.netlistItems', async (uri: string, paths: string[], maxDepth = 8) => {
+    const doc = getDocument?.(String(uri));
+    if (!doc) {return {error: 'no document ' + uri};}
+    const want = new Set(paths.map(String));
+    const found: Record<string, NetlistItem> = {};
+    const walk = async (item: NetlistItem | undefined, depth: number): Promise<void> => {
+      if (depth > maxDepth || Object.keys(found).length === want.size) {return;}
+      for (const k of await doc.getScopeChildren(item)) {
+        const p = k.instancePath();
+        if (want.has(p)) {found[p] = k;}
+        if (k.contextValue === 'netlistScope' && [...want].some((w) => w === p || w.startsWith(p + '.'))) {await walk(k, depth + 1);}
+      }
+    };
+    await walk(undefined, 0);
+    return found;
+  }));
   // vscode-port: what the wisp-helper handler showed the user for a file (status bar, error messages,
   // refusal, per-signal errors). Arg: the document uri string.
   context.subscriptions.push(vscode.commands.registerCommand('vaporview.e2e.wispState', (uri: string) => {
@@ -113,7 +131,11 @@ export function registerE2EHook(context: vscode.ExtensionContext, getPanel: () =
     const doc = getDocument?.(String(uri));
     const h: any = doc?.handler;
     if (!h || typeof h.query !== 'function') {return {error: 'no wisp document ' + uri};}
-    const r = await h.query(req);
+    // cancelOnSend : cancel the request as soon as it is sent (a reader that moved on), as an aborted query does
+    let n = 0;
+    const signal = req && req.cancelOnSend ? ({get aborted() { return n++ > 0; }, addEventListener() {}, removeEventListener() {}} as any) : undefined;
+    const q = req && req.cancelOnSend ? (({cancelOnSend, ...rest}: any) => rest)(req) : req;
+    const r = await h.query(q, signal ? {signal} : {});
     return {result: r.result, verified: r.verified, error: r.error, code: r.code};
   }));
   // vscode-port: feed per-signal errors to a document's reply check and return the status they leave {status, level}

@@ -5,7 +5,7 @@
 //   top.slow  8 bits, (t / 100000) & 0xff, changes every 100000         (13 changes: loaded whole)
 const fs = require('fs'), os = require('os'), path = require('path');
 const { execFileSync } = require('child_process');
-const { vscode, assert, until, open, query } = require('./helpers.cjs');
+const { vscode, assert, until, open, query, activate } = require('./helpers.cjs');
 const w = require('./wisp-common.cjs');
 
 const T_END = 1200000;
@@ -117,7 +117,8 @@ module.exports = {
   'wisp large: searchText (RISC-V) in the extension host vs the page scan': async () => {
     const uri = await ready('large searchText');
     if (!uri) return;
-    const F = require(path.join(__dirname, '..', '..', '..', 'dist', 'host_formats.js'));
+    // the formatters of the extension under test: an installed VSIX's own dist/ (run-installed.mjs), else the dev folder's
+    const F = require(path.join((await activate()).extensionPath, 'dist', 'host_formats.js'));
     const text = (v) => F.formatRiscvBinaryString(bin(v, 16), true, F.riscvOptions.riscv);
     // A value whose disassembly no other 16-bit value shares: the search is "cnt == v" in RISC-V text.
     const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');

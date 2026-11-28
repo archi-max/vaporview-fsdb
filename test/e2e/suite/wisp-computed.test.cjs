@@ -2,7 +2,7 @@
 // H's 2-driver wire tb_h.dut.bus; with outsideWrites none the helper computes it and answers it in windows only). Its
 // valueAt was refused ("a computed signal answers window requests only"), so the value API, inline values, Locals and
 // Watch showed nothing for it. The data layer learns such ids from the refusal and answers them through windows.
-// FSDB (h.vcs.fsdb, outsideWrites none), then WCZ (h.vcs.wcz; the converter stores bus). Truth: tb_h.sv, bus = b (1010)
+// FSDB (h.sim.fsdb, outsideWrites none), then WCZ (h.sim.wcz; the converter stores bus). Truth: tb_h.sv, bus = b (1010)
 // before t=30, a (0101) after.
 const { vscode, assert, until, open, root, activate, format } = require('./helpers.cjs');
 const path = require('path');
@@ -61,6 +61,13 @@ module.exports = {
         assert.strictEqual(r.result.t, want, `search ${JSON.stringify(req)}: ${JSON.stringify(r)}`);
         lines.push(`search ${req.value} from ${req.t} dir ${req.dir} -> ${r.result.t}`);
       }
+      // a point read cancelled by its reader (moved on) must not leave "no answer" for the next reader of that point
+      // (the cancelled reply was cached for the open: CVA6 inline/link "1 signal can't be read: no answer")
+      const cx = await q({ cmd: 'valueAt', signalIds: [bv.signalId], t: 47, cancelOnSend: true });
+      const after = await q({ cmd: 'valueAt', signalIds: [bv.signalId], t: 47 });
+      assert.ok(after && after.result && after.result.values && after.result.values[0] === '0101' && !(after.result.errors && after.result.errors[0]),
+        `after a cancelled read of the same point: ${JSON.stringify(after)} (cancelled: ${JSON.stringify(cx)})`);
+      lines.push(`cancelled point read then bus@47=${after.result.values[0]}`);
       // Oracle: on stored rows the helper's own search / edge / valueAt answers equal the windowed answers (the same ids
       // forced through the computed path), both directions, exact values and '?' wildcards.
       let compared = 0;

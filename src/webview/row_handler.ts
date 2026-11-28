@@ -173,6 +173,7 @@ export class RowHandler {
       );
 
       this.rowItems[rowId] = varItem;
+      if (signal.noValue !== undefined) { varItem.noValue = signal.noValue; } // vscode-port: no data to ask for
       if (netlistId !== undefined) {
         netlistIdList.push(netlistId);
       }
@@ -196,6 +197,7 @@ export class RowHandler {
           rowId: rowId,
         };
         signalIdList.push(signalQueueEntry);
+        varItem.requested = true; // vscode-port
       }
 
       // Check for enum type
