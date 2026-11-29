@@ -44,5 +44,34 @@
         }
       ]
     }
+  },
+  "regions": {
+    "mac": [
+      {
+        "label": "waveform toolbar strip (codicons)",
+        "x0": 52,
+        "y0": 64,
+        "x1": 1439,
+        "y1": 96,
+        "maxPx": 12,
+        "minInk": 500,
+        "except": [
+          "link-hover-.*",
+          "driver-highlight-.*"
+        ]
+      }
+    ],
+    "linux": [
+      {
+        "label": "waveform toolbar strip (codicons)",
+        "x0": 52,
+        "y0": 66,
+        "x1": 1599,
+        "y1": 92,
+        "maxPx": 12,
+        "minInk": 500,
+        "except": []
+      }
+    ]
   }
 }

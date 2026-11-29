@@ -40,7 +40,7 @@ function e2eRows() {
     const item: any = rowHandler.rowItems[rowId];
     const sid = item?.signalId;
     return {rowId, name: item?.signalName, signalId: sid, encoding: item?.encoding, windowed: sid !== undefined && windowCache.isWindowed(sid),
-      format: item?.valueFormat?.id, formatCached: !!(item?.getWaveformData?.()?.formattedValues?.[item?.valueFormat?.id]?.formatCached), inView: e2eInView(rowId), value: labelsPanel.valueAtMarker[rowId] ?? null, loaded: sid !== undefined && !!dataManager.valueChangeData[sid], summary: sid !== undefined && dataManager.summarySignals.has(sid), summaryBadge: !!document.querySelector(`#label-${rowId} .vv-summary-badge`)};
+      format: item?.valueFormat?.id, formatCached: !!(item?.getWaveformData?.()?.formattedValues?.[item?.valueFormat?.id]?.formatCached), inView: e2eInView(rowId), value: labelsPanel.valueAtMarker[rowId] ?? null, loaded: sid !== undefined && !!dataManager.valueChangeData[sid], noValue: (item as any)?.noValue ?? null, summary: sid !== undefined && dataManager.summarySignals.has(sid), summaryBadge: !!document.querySelector(`#label-${rowId} .vv-summary-badge`)};
   });
 }
 function e2eAction(q: any): any {
@@ -119,7 +119,7 @@ function handleE2EQuery(message: any) {
   let result: any = null; let error: string | null = null;
   const q0 = message.query || {};
   if (q0.kind === 'view') { // vscode-port: the visible time range and the marker
-    vscode.postMessage({command: 'e2e-reply', id: message.id, error: null, result: {left: viewport.timeScrollLeft, right: viewport.timeScrollRight, width: viewport.viewerWidth, marker: viewerState.markerTime}});
+    vscode.postMessage({command: 'e2e-reply', id: message.id, error: null, result: {left: viewport.timeScrollLeft, right: viewport.timeScrollRight, width: viewport.viewerWidth, marker: viewerState.markerTime, altMarker: viewerState.altMarkerTime}}); // vscode-port: altMarker for the e2e
     return;
   }
   if (q0.kind === 'idle') {

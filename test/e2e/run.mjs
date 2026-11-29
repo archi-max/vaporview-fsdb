@@ -128,6 +128,24 @@ async function runUnderPlaywright() {
   });
   const proc = app.process();
   const exited = new Promise((resolve) => proc.on('exit', (code) => resolve(code === null ? 1 : code)));
+  // vscode-port: after the suite printed its E2E SUMMARY, VS Code under Playwright once
+  // stayed up for 27 min (extension host gone, main process alive) and held the Mac e2e lock. Give it EXIT_GRACE_MS to
+  // exit on its own, then close it, and take the exit code from the summary (fail=0 -> 0).
+  const EXIT_GRACE_MS = +(process.env.E2E_EXIT_GRACE_MS || 60000);
+  let summary = null; let tail = '';
+  const summaryDone = new Promise((resolve) => proc.stdout.on('data', (d) => {
+    tail = (tail + d.toString()).slice(-4096);
+    const m = !summary && /E2E SUMMARY pass=(\d+) fail=(\d+) skip=(\d+)/.exec(tail);
+    if (m) { summary = { fail: +m[2] }; resolve(); }
+  }));
+  let gone = false; exited.then(() => { gone = true; });
+  const forced = summaryDone.then(() => new Promise((r) => setTimeout(r, EXIT_GRACE_MS).unref())).then(async () => {
+    if (gone) { return new Promise(() => {}); } // exited on its own: the race already has its code
+    console.error(`E2E WARN VS Code still running ${EXIT_GRACE_MS / 1000} s after E2E SUMMARY: closing it`);
+    await Promise.race([app.close().catch(() => {}), new Promise((r) => setTimeout(r, 15000))]);
+    try { proc.kill('SIGKILL'); } catch {}
+    return summary.fail ? 1 : 0;
+  });
   proc.stdout.on('data', (d) => process.stdout.write(d));
   proc.stderr.on('data', (d) => process.stderr.write(d));
   const page = await app.firstWindow();
@@ -152,7 +170,7 @@ async function runUnderPlaywright() {
           if (req.op === 'pin') { await pinMac(); }
           else if (req.op === 'shot') {
             await pinMac();
-            const png = await page.screenshot({ scale: 'css' });
+            const png = await page.screenshot({ scale: 'css', timeout: 60000 }); // (an explicit error, inside the client's wait)
             const w = png.readUInt32BE(16), h = png.readUInt32BE(20);
             if (w !== MAC_W || h !== MAC_H) { throw new Error(`mac shot is ${w}x${h}, expected ${MAC_W}x${MAC_H} (screen too small?)`); }
             result.png = png.toString('base64');
@@ -166,9 +184,10 @@ async function runUnderPlaywright() {
       await new Promise((r) => setTimeout(r, 50));
     }
   })();
-  const code = await exited;
+  const code = await Promise.race([exited, forced]);
   done = true;
-  await serve.catch(() => {});
+  // (a request stuck in Playwright must not hold the run open after VS Code is gone)
+  await Promise.race([serve.catch(() => {}), new Promise((r) => setTimeout(r, 5000))]);
   fs.rmSync(shotDir, { recursive: true, force: true });
   return code;
 }

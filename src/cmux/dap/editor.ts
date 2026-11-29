@@ -13,6 +13,7 @@ import { valueBits, valueIn, pathKey, type SignalMeta } from './wave-data';
 import { type DebugValue, noValueShown } from './engine';
 import { isNoValue } from '../shared/port_resolve'; // vscode-port 
 import { withReadingNote } from './reading-note'; // vscode-port #13
+import { barValuesAt } from './bar_reads'; // vscode-port
 import { scopeLinesAbove } from './sticky-scope'; // vscode-port task #11
 
 export const SV_LANGUAGES = ['verilog', 'systemverilog'];
@@ -120,11 +121,17 @@ export class DebuggerEditor implements vscode.InlineValuesProvider {
     if (next && next !== (s.editorScope || []).join('.')) { void s.customRequestLocal('setLocalsScope', { path: next }); }
   }
 
-  private async changedIn(session: WaveformDebugSession, scope: string[], time: number, previous: number | null): Promise<{ vars: SignalMeta[]; changed: Set<string> }> {
+  // vscode-port: null when a newer stop came during the reads (bar_reads.ts: its remaining chunks
+  // are not sent; the newer stop's own refresh draws)
+  private async changedIn(session: WaveformDebugSession, scope: string[], time: number, previous: number | null, current: () => boolean = () => true): Promise<{ vars: SignalMeta[]; changed: Set<string> } | null> {
     const vars = (await session.data.children(scope)).filter((c) => c.kind === 'var') as SignalMeta[];
     const changed = new Set<string>();
     if (previous === null) { return { vars, changed }; }
-    const before = await session.engine.valuesAt(vars, previous), now = await session.engine.valuesAt(vars, time);
+    const read = (vs: SignalMeta[], t: number) => session.engine.valuesAt(vs, t);
+    const before = await barValuesAt(vars, previous, read, current);
+    if (!before) { return null; }
+    const now = await barValuesAt(vars, time, read, current);
+    if (!now) { return null; }
     // signals without dump values are read through the design, all of them in one batch per time (was one
     // read per signal, in series: a big FSDB without port copies spent most of a stop here)
     const missing = vars.map((_v, i) => i).filter((i) => before[i] === undefined || now[i] === undefined);
@@ -174,7 +181,9 @@ export class DebuggerEditor implements vscode.InlineValuesProvider {
         const inst = await this.resolver.thisInstance(mod, session.data, mods);
         if (!inst || (only !== null && pathKey(inst) !== only)) { continue; }
         if (session.lastStop !== stop) { return; } // (a step came: its own refresh draws; these reads stop here)
-        const { changed } = await this.changedIn(session, inst, stop.time, stop.previousTime);
+        const bars = await this.changedIn(session, inst, stop.time, stop.previousTime, () => session.lastStop === stop);
+        if (!bars) { return; } // (a newer stop: its own refresh draws)
+        const { changed } = bars;
         const { drivers } = signalLines(lines, mod, changed);
         const byLine = new Map<number, string[]>();
         for (const [name, ns] of drivers) { for (const n of ns) { const l = byLine.get(n) || []; if (!l.includes(name)) { l.push(name); } byLine.set(n, l); } }

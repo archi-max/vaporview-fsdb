@@ -1,4 +1,4 @@
-// vscode-port (from a fresh-user walkthrough of Debug mode). FSDB then WCZ (E2E_FORMAT).
+// vscode-port. FSDB then WCZ (E2E_FORMAT).
 // 1. Alt+F7 (line breakpoint in any instance) after "Remove All Breakpoints" did nothing: the toggle remembered the line
 //    as marked, so the next press removed a breakpoint that was no longer there.
 // 2. Evaluate of a known signal with no value: hover showed nothing ("error"), watch / repl said "has no value" without

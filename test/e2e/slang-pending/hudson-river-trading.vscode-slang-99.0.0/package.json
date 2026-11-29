@@ -1,0 +1,13 @@
+{
+  "name": "vscode-slang",
+  "publisher": "hudson-river-trading",
+  "displayName": "slang (e2e stand-in: activate() never settles)",
+  "description": "vscode-port e2e only (link-slang-pending): stands in for the slang extension while its install prompt is unanswered. Never packaged. Version 99.0.0 so VS Code never auto-updates it to the real slang extension from the marketplace (it did with 0.0.1). No activation events: VS Code never starts it on its own (a workspaceContains activation that never settles kept the e2e test runner from starting); only the link's ext.activate() does, and that call stays pending.",
+  "version": "99.0.0",
+  "vvPending": true,
+  "engines": {
+    "vscode": "^1.80.0"
+  },
+  "activationEvents": [],
+  "main": "./extension.js"
+}

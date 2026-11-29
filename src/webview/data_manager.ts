@@ -157,6 +157,23 @@ export class WaveformDataManager {
   updateWaveformChunk(message: ValueChangeDataChunk) {
 
     const signalId = message.signalId;
+    // vscode-port: a whole load the helper refused (its reason): the rows say "no value (reason)" (an empty
+    // change list would draw x, and updateWaveform cannot take one)
+    const refused = (message as unknown as {noValue?: string}).noValue;
+    if (typeof refused === 'string' && this.valueChangeDataTemp[signalId]) {
+      const rows = this.valueChangeDataTemp[signalId].rowIdList || [];
+      this.receiveSignal(signalId);
+      this.clearTempWaveformData(signalId);
+      rows.forEach((rowId: RowId) => {
+        const item = rowHandler.rowItems[rowId];
+        if (!(item instanceof NetlistVariable)) {return;}
+        item.noValue = refused;
+        labelsPanel.valueAtMarker[rowId] = [];
+        events.redrawVariable(rowId);
+      });
+      labelsPanel.renderLabelsPanels();
+      return;
+    }
     if (this.valueChangeDataTemp[signalId].totalChunks === 0) {
       this.valueChangeDataTemp[signalId].totalChunks = message.totalChunks;
       this.valueChangeDataTemp[signalId].chunkLoaded = new Array(message.totalChunks).fill(false);

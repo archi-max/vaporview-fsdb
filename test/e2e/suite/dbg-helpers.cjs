@@ -48,13 +48,14 @@ async function outsideWrites(value) {
   if (c.inspect('wisp.outsideWrites')?.workspaceValue !== value) { await c.update('wisp.outsideWrites', value, vscode.ConfigurationTarget.Workspace); }
 }
 
-/** `opts.outsideWrites`: 'unset' opens an FSDB/WCZ twin without the setting (no helper-computed port copies; cases). */
+/** `opts.outsideWrites`: 'unset' opens an FSDB/WCZ twin with outsideWrites "unknown" (no helper-computed port copies; 
+ *  cases; 0.1.2: the default is "none", so the opt-out is set explicitly). */
 async function start(extra = {}, file = 'dbg/dbg.vcd', opts = {}) {
   // FSDB/WCZ (E2E_FORMAT twins, or a file given): through wisp-helper.
   const fmt = require('./helpers.cjs').format;
   // The VCS twins of the fixture are plain simulation dumps (no force/deposit, no outside writes): stated, so their
   // port copies (u1.en, w0, wrap, next ...) carry values, as the VCD's do.
-  if (fmt !== 'vcd' && typeof file === 'string') { await closeAll(); await outsideWrites(opts.outsideWrites === 'unset' ? undefined : 'none'); }
+  if (fmt !== 'vcd' && typeof file === 'string') { await closeAll(); await outsideWrites(opts.outsideWrites === 'unset' ? 'unknown' : 'none'); }
   if ((fmt !== 'vcd' || typeof file !== 'string') && !(await require('./wisp-common.cjs').useHelper('dbg on ' + String(file)))) { throw new Error('no wisp-helper (E2E_WISP_HELPER) for ' + String(file)); }
   track();
   await stopAll();

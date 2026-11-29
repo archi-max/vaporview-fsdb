@@ -6,6 +6,9 @@
 // UPDATE_BASELINES=1 copies out/*.png (not *.diff.png) over the baselines: only after looking at the new images.
 // BASELINE_ONLY=<regex> limits the update to matching names. tolerance.json "hold": name regexes whose screenshots are
 // reviewed but not yet approved (waiting on an owner's fix): reported as HOLD, not compared, not failed.
+// tolerance.json "regions": {linux|mac: [{label, x0, y0, x1, y1, maxPx, minInk, except: [name regexes]}]}: strict pixel
+// limits inside a rectangle (the waveform toolbar strip), checked in addition to maxRatio; minInk fails a band that is
+// plain background in the new shot (the toolbar moved out of it).
 // Usage: node test/visual/diff.mjs [--require name,name]   Exit 1 on any FAIL.
 import fs from 'node:fs';
 import path from 'node:path';
@@ -82,6 +85,35 @@ export function compare(a, b, channel, masks = []) {
   return { diff, ratio: diff / n, image: { w: a.w, h: a.h, rgba: img } };
 }
 
+/** Strict regions for `name`: differing (red) pixels of the compare() image `img` inside each rectangle (over maxPx
+ *  fails), and, with minInk, the new shot `shot` must have at least minInk pixels in it that differ from the rectangle's
+ *  most common colour by more than `channel` (a toolbar that moved out of a fixed band leaves it uniform background). */
+export function regionFails(img, shot, regions, name, channel) {
+  const out = [];
+  for (const g of regions) {
+    if ((g.except || []).some((e) => new RegExp(`^(?:${e})$`).test(name))) { continue; }
+    const y1 = Math.min(g.y1, img.h - 1), x1 = Math.min(g.x1, img.w - 1);
+    let n = 0; const cnt = new Map();
+    for (let y = g.y0; y <= y1; y++) {
+      for (let x = g.x0; x <= x1; x++) {
+        const o = (y * img.w + x) * 4;
+        if (img.rgba[o] === 255 && img.rgba[o + 1] === 0 && img.rgba[o + 2] === 0) { n++; }
+        const k = (shot.rgba[o] << 16) | (shot.rgba[o + 1] << 8) | shot.rgba[o + 2]; cnt.set(k, (cnt.get(k) || 0) + 1);
+      }
+    }
+    if (n > g.maxPx) { out.push({ ...g, why: `${n} px differ > ${g.maxPx} px` }); }
+    if (g.minInk) {
+      const bg = [...cnt.entries()].sort((p, q) => q[1] - p[1])[0][0]; const br = bg >> 16, bgg = (bg >> 8) & 255, bb = bg & 255;
+      let ink = 0;
+      for (let y = g.y0; y <= y1; y++) {
+        for (let x = g.x0; x <= x1; x++) { const o = (y * img.w + x) * 4; if (Math.max(Math.abs(shot.rgba[o] - br), Math.abs(shot.rgba[o + 1] - bgg), Math.abs(shot.rgba[o + 2] - bb)) > channel) { ink++; } }
+      }
+      if (ink < g.minInk) { out.push({ ...g, why: `${ink} ink px < ${g.minInk} (band is background: the toolbar is not in it)` }); }
+    }
+  }
+  return out;
+}
+
 function main() {
   const tol = JSON.parse(fs.readFileSync(path.join(here, 'tolerance.json'), 'utf8'));
   const req = process.argv.includes('--require') ? process.argv[process.argv.indexOf('--require') + 1].split(',') : [];
@@ -110,12 +142,18 @@ function main() {
     const t = Object.assign({}, tol.default, tol[name] || {});
     const bp = path.join(baseDir, f);
     if (!fs.existsSync(bp)) { fail++; console.log(`VISUAL FAIL ${name}: no baseline (look at out/${f}, then UPDATE_BASELINES=1)`); continue; }
-    const r = compare(readPng(fs.readFileSync(path.join(outDir, f))), readPng(fs.readFileSync(bp)), t.channel, [...(nm['*'] || []), ...(nm[name] || [])]);
+    const shot = readPng(fs.readFileSync(path.join(outDir, f)));
+    const r = compare(shot, readPng(fs.readFileSync(bp)), t.channel, [...(nm['*'] || []), ...(nm[name] || [])]);
     const pct = (r.ratio * 100).toFixed(3);
-    if (r.sizeMismatch || r.ratio > t.maxRatio) {
+    // Strict regions (tolerance.json "regions"): a few pixels may differ inside, whatever the whole-image ratio. The
+    // waveform toolbar strip: four missing codicons are ~250 px, under 0.1% of a Mac shot, so the ratio alone passed them.
+    const strict = r.image ? regionFails(r.image, shot, (tol.regions || {})[mac ? 'mac' : 'linux'] || [], name, t.channel) : [];
+    for (const s of strict) { console.log(`VISUAL REGION FAIL ${name}: ${s.label}: ${s.why} (x ${s.x0}-${s.x1}, y ${s.y0}-${s.y1})`); }
+    if (r.sizeMismatch || r.ratio > t.maxRatio || strict.length) {
       fail++;
       if (r.image) { fs.writeFileSync(path.join(outDir, name + '.diff.png'), writePng(r.image)); }
-      console.log(`VISUAL FAIL ${name}: ${r.sizeMismatch ? 'size differs' : `${r.diff} px (${pct}%) > ${(t.maxRatio * 100).toFixed(3)}%`} -> out/${name}.diff.png`);
+      const why = r.sizeMismatch ? 'size differs' : r.ratio > t.maxRatio ? `${r.diff} px (${pct}%) > ${(t.maxRatio * 100).toFixed(3)}%` : `region check (${r.diff} px, ${pct}% overall)`;
+      console.log(`VISUAL FAIL ${name}: ${why} -> out/${name}.diff.png`);
     } else { pass++; console.log(`VISUAL PASS ${name}: ${r.diff} px (${pct}%) <= ${(t.maxRatio * 100).toFixed(3)}%`); }
   }
   console.log(`VISUAL SUMMARY pass=${pass} fail=${fail}`);

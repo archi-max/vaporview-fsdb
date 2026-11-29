@@ -17,6 +17,7 @@ const num = (v) => /^[01]+$/.test(String(v)) ? parseInt(String(v), 2) : NaN;
 async function unsetOutsideWrites() {
   const c = vscode.workspace.getConfiguration('vaporview');
   for (const t of [vscode.ConfigurationTarget.Workspace, vscode.ConfigurationTarget.Global]) { await c.update('wisp.outsideWrites', undefined, t); }
+  await c.update('wisp.outsideWrites', 'unknown', vscode.ConfigurationTarget.Global); // 0.1.2: default "none"; the opt-out is explicit
 }
 /** The design comes from the link's top level (dbg_top): a vaporview.trace.designArgs / designRoot another test left
  *  (trace-wisp sets them per case) would make the resolver load that design instead. Saved, cleared, restored. */
@@ -178,5 +179,12 @@ module.exports = {
     } finally {
       await vscode.commands.executeCommand('workbench.action.closeAllEditors');
     }
+  },
+  // vscode-port: the opt-out cases above set "unknown" at user level; later files get the default ("none") back
+  'Value API: outsideWrites returns to its default after the opt-out cases': async () => {
+    const c = vscode.workspace.getConfiguration('vaporview');
+    for (const t of [vscode.ConfigurationTarget.Workspace, vscode.ConfigurationTarget.Global]) { await c.update('wisp.outsideWrites', undefined, t); }
+    const i = vscode.workspace.getConfiguration('vaporview').inspect('wisp.outsideWrites');
+    assert.strictEqual(i.globalValue, undefined); assert.strictEqual(i.defaultValue, 'none');
   },
 };

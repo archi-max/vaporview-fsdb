@@ -90,6 +90,30 @@
     return ((x.a ^ y.a) & care) === 0n;
   }
 
+  // A run's blocking writes to one target, in order (`wdata_aligned = '0; wdata_aligned[44:0] =
+  // wdata_i;`), bit by bit: complete when every bit of the target has a last writer; known when each of those last
+  // writers read nothing the run lacks (its taint: the missing leaves / carried locals its right side and indices
+  // read, directly or through a local or an earlier write). A bit no write reaches, or whose last writer read a value
+  // the dump does not have, leaves the whole value not exact. Pure (unit test: test/unit/comb-final.cjs).
+  function combFinal(recs, width) {
+    const last = new Array(width).fill(-1);
+    recs.forEach((w, i) => {
+      const lo = w.lsb || 0;
+      for (let k = Math.max(0, lo); k < Math.min(width, lo + (w.width || width)); k++) { last[k] = i; }
+    });
+    const complete = width > 0 && last.every((i) => i >= 0);
+    const writers = [...new Set(last.filter((i) => i >= 0))].map((i) => recs[i]);
+    const missing = new Set();
+    let known = complete;
+    for (const w of writers) {
+      // (a merged x-propagation write, or one made outside an assignment: its reads are not tracked)
+      if (w.merged || !w.taint) { known = false; continue; }
+      for (const x of w.taint) { missing.add(x); }
+    }
+    if (missing.size) { known = false; }
+    return { complete, known, last, missing: [...missing] };
+  }
+
   function createEngine(config) {
     const X = config.expr || root.cmuxExpr;
     const models = config.models;
@@ -195,16 +219,17 @@
           const l = ctx.locals.get(name);
           // (not assigned yet in this run: a static local holds the last activation's value,
           // not known here; the run says so, staticLocal)
-          if ((!l || l.carried) && ctx.carried) { ctx.carried.add(name); }
+          if ((!l || l.carried) && ctx.carried) { ctx.carried.add(name); tainted(ctx, ['$local:' + name]); }
+          if (l && l.write && l.write.taint) { tainted(ctx, l.write.taint); }
           return { value: l ? l.value : allX(1), src: 'local', name, write: l && l.write };
         }
         const p = absOf(ctx.m.path, name);
-        if (ctx.blocking.has(p)) { const b = ctx.blocking.get(p); return { value: b.value, src: 'blocking', path: p, write: b.write }; }
+        if (ctx.blocking.has(p)) { const b = ctx.blocking.get(p); if (b.write && b.write.taint) { tainted(ctx, b.write.taint); } return { value: b.value, src: 'blocking', path: p, write: b.write }; }
         const v = ctx.vals.get(p);
         if (v === undefined) {
           const s = signalOf(ctx.m, name);
           const w = s ? Math.max(1, s.width) : 1;
-          ctx.missing.add(p);
+          ctx.missing.add(p); tainted(ctx, [p]);
           return { value: allX(w), src: ctx.vals.has(p) ? 'notDumped' : 'notFetched', path: p };
         }
         return { value: v, src: 'signal', path: p };
@@ -284,7 +309,7 @@
             ctx.elemsRead.add(p);
             if (!ctx.vals.has(p)) { ctx.needElems.add(p); merged = allX(el.width); continue; }
             const v = ctx.vals.get(p);
-            if (v === undefined) { ctx.missing.add(p); }
+            if (v === undefined) { ctx.missing.add(p); tainted(ctx, [p]); }
             const ev = v === undefined ? allX(el.width) : fit(v, el.width);
             merged = merged ? merge(merged, ev) : ev;
           }
@@ -304,7 +329,7 @@
       ctx.elemsRead.add(p);
       if (!ctx.vals.has(p)) { ctx.needElems.add(p); return { value: allX(el.width), src: 'notFetched', path: p, k, key, index: idx, more }; }
       const v = ctx.vals.get(p);
-      if (v === undefined) { ctx.missing.add(p); return { value: allX(el.width), src: 'elemNotDumped', path: p, k, key, index: idx, more }; }
+      if (v === undefined) { ctx.missing.add(p); tainted(ctx, [p]); return { value: allX(el.width), src: 'elemNotDumped', path: p, k, key, index: idx, more }; }
       return { value: v, src: 'element', path: p, k, key, index: idx, more };
     }
 
@@ -321,7 +346,17 @@
     const iterOf = (ctx) => (ctx.loopVars && ctx.loopVars.size ? Object.fromEntries(ctx.loopVars) : undefined);
     function newCtx(m, vals, mode) {
       return { m, vals, mode: mode || 'optimistic', locals: new Map(), blocking: new Map(), writes: new Map(), decisions: [],
-        reasons: [], missing: new Set(), carried: new Set(), needElems: new Set(), elemsRead: new Set(), statements: 0, path: [], opaque: [], ran: new Set(), loopVars: new Map() };
+        reasons: [], missing: new Set(), carried: new Set(), needElems: new Set(), elemsRead: new Set(), statements: 0, path: [], opaque: [], ran: new Set(), loopVars: new Map(),
+        // taint: the missing leaves (and carried locals) an assignment's right side reads, while it is
+        // evaluated; outsideMiss: those read anywhere else (conditions, indices outside a right side): see combFinal
+        taint: null, outsideMiss: new Set() };
+    }
+    // a value the run reads that it does not know: for the assignment being evaluated, else the run's
+    function tainted(ctx, items) {
+      if (!items) { return; }
+      const into = ctx.taint || ctx.outsideMiss;
+      if (!into) { return; }
+      for (const x of items) { into.add(x); }
     }
     function fork(ctx) {
       return Object.assign({}, ctx, { locals: new Map(ctx.locals), blocking: new Map(ctx.blocking), writes: new Map([...ctx.writes].map(([k, v]) => [k, v.slice()])), decisions: ctx.decisions.slice(), path: ctx.path.slice(), loopVars: new Map(ctx.loopVars || []) });
@@ -379,7 +414,7 @@
         lsb = Number(off.a);
       }
       const width = lhs.width || value.w;
-      const rec = { stmt: s, lhs, target, lsb, width, value: fit(value, width), decisions: ctx.decisions.slice(), path: ctx.path.slice(), ctx: null, iter: iterOf(ctx) };
+      const rec = { stmt: s, lhs, target, lsb, width, value: fit(value, width), decisions: ctx.decisions.slice(), path: ctx.path.slice(), ctx: null, iter: iterOf(ctx), taint: ctx.taint ? new Set(ctx.taint) : null };
       rec.ctx = { m: ctx.m, vals: ctx.vals, locals: new Map(ctx.locals), blocking: new Map(ctx.blocking) };
       if (isLocal(target)) {
         const old = ctx.locals.get(target);
@@ -417,8 +452,16 @@
         case 'asgn': {
           const lhs = s.lhs;
           const w = lhs.concat ? lhs.width : (lhs.width || widthOfTarget(ctx, lhs.name) || s.rhs.width || 1);
-          const v = evalExpr(s.rhs, ctx, w).value;
-          write(ctx, s, lhs, v);
+          const outer = ctx.taint;
+          ctx.taint = new Set();
+          let v;
+          try {
+            v = evalExpr(s.rhs, ctx, w).value;
+            write(ctx, s, lhs, v);
+          } finally {
+            const mine = ctx.taint; ctx.taint = outer;
+            if (outer) { for (const x of mine) { outer.add(x); } }
+          }
           // (an unrolled loop's iteration: its variable's value, for the decisions and writes that follow)
           if (s.loop && lhs.name && !hasX(v)) { if (!ctx.loopVars) { ctx.loopVars = new Map(); } ctx.loopVars.set(lhs.name, Number(v.a)); }
           // What the functions its right side calls write (the model's "writes").
@@ -1016,6 +1059,9 @@
       // value to check it against, no last change): whether its value follows exactly from the dump's inputs.
       const approx = (skip) => step.reasons.some((r) => (r.code === 'multiDriven' && r.consistent > 1) || (APPROXIMATE.includes(r.code) && !skip.includes(r.code)));
       step.valueTrust = step.consistent === false ? 'inconsistent' : approx(['targetNotDumped', 'sinceUnknown']) ? 'approximate' : step.computed ? 'computed' : 'exact';
+      // finalExact: the target's whole value (final) follows from the dump, judged on the writes
+      // that reach its bits (combFinal); what the run's other statements read without a value does not count
+      if (step.finalExact) { step.finalExact = step.consistent !== false && !step.computed && !approx(['targetNotDumped', 'sinceUnknown', 'notDumped', 'staticLocal']); }
       if (step.consistent === false) { return 'inconsistent'; }
       if (approx([])) { return 'approximate'; }
       return step.computed ? 'computed' : 'exact';
@@ -1681,9 +1727,13 @@
       const recs = ctx.writes.get(targetPath) || [];
       const tw = sig.width;
       if (fin && tw && recs.every((w) => !w.stmt || !w.stmt.nb)) {
-        const cover = new Array(tw).fill(false);
-        for (const w of recs) { const lo = w.lsb || 0; for (let k = lo; k < Math.min(tw, lo + (w.width || tw)); k++) { cover[k] = true; } }
-        if (cover.every(Boolean)) { r.final = shown(fin.value); }
+        const cf = combFinal(recs, tw);
+        if (cf.complete) {
+          r.final = shown(fin.value);
+          // exact when each bit's last writer read only what the dump has: the run's other
+          // statements (p_align's wdata_aligned = wdata_i, for be_aligned) may read what it lacks, it doesn't matter
+          if (cf.known && ctx.outsideMiss && !ctx.outsideMiss.size) { r.finalExact = true; }
+        }
       }
       r.consistent = consistent;
       r.path = (pick.path || []).map((x) => ({ loc: locOf(m, x.stmt.loc), branch: x.branch }));
@@ -3059,5 +3109,5 @@
     }
   }
 
-  root.cmuxTrace = Object.freeze({ createEngine, xChain, MODEL_VERSION });
+  root.cmuxTrace = Object.freeze({ createEngine, xChain, MODEL_VERSION, combFinal });
 })(typeof window !== 'undefined' ? window : globalThis);

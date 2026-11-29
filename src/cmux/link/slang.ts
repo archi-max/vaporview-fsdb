@@ -180,6 +180,11 @@ export function toLocation(l: LspLocation): vscode.Location {
   return new vscode.Location(vscode.Uri.parse(l.uri), new vscode.Range(l.range.start.line, l.range.start.character, l.range.end.line, l.range.end.character));
 }
 
+/** The timer behind the slang extension's activation cap (unit tests replace it). */
+export const slangTimers = {
+  after: (ms: number): Promise<void> => new Promise((r) => { const t = setTimeout(r, ms); (t as any).unref?.(); }),
+};
+
 // #region Slang
 export class Slang {
   private transport: Transport | undefined;
@@ -194,9 +199,20 @@ export class Slang {
 
   /** The connection, made on first use. Undefined when neither route is available. */
   async connect(): Promise<Transport | undefined> {
+    // Our own slang-server stood in while the slang extension was still activating: now that it has, use it.
+    if (this.transport && this.fallback && !this.connecting && (this.extensionReady || vscode.extensions.getExtension(SLANG_EXTENSION_ID)?.isActive)) {
+      this.log('source link: switching from our own slang-server to the slang extension');
+      const state = this.compilation;
+      this.dispose();
+      const t = await this.connect();
+      if (t && (state.target || state.explore)) { await this.restore(state).catch(() => undefined); }
+      return this.transport;
+    }
     if (this.transport) { return this.transport; }
     // A failed connection is not retried on every request (each attempt starts and stops a slang-server: 22-61 ms
     // per row add on a big FSDB): only after RETRY_MS, or at once after resetConnection() (settings, sources changed).
+    // (A connection that failed only because the slang extension was still activating is retried once it is active.)
+    if (this.unavailable === Slang.NOT_ACTIVATED && vscode.extensions.getExtension(SLANG_EXTENSION_ID)?.isActive) { this.failedAt = undefined; }
     if (this.failedAt !== undefined && Date.now() - this.failedAt < Slang.RETRY_MS) { return undefined; }
     if (!this.connecting) { this.connecting = this.makeTransport().finally(() => { this.connecting = undefined; }); }
     this.transport = await this.connecting;
@@ -208,14 +224,45 @@ export class Slang {
   /** Forget a failed connection (the settings or the workspace's sources changed): the next request tries again. */
   resetConnection() { this.failedAt = undefined; }
 
+  /** Why the last connection failed, when it is more than "no slang-server" (SlangUnavailable's message). */
+  private unavailable: string | undefined;
+  /** The transport is our own slang-server, started because the slang extension had not finished activating. */
+  private fallback = false;
+  /** That activation has since finished. */
+  private extensionReady = false;
+  private static readonly ACTIVATE_MS = 5000;
+  private static readonly NOT_ACTIVATED = 'The slang extension has not finished activating: it may be waiting on its own prompt (install slang-server). Answer that prompt, or set vaporview.sourceLink.slangConnection to "own" to use a slang-server of your own.';
+
   private async makeTransport(): Promise<Transport | undefined> {
     this.counts.connects++;
+    this.unavailable = undefined;
     const cfg = vscode.workspace.getConfiguration('vaporview.sourceLink');
     const pref = cfg.get<string>('slangConnection', 'auto');
     const ext = vscode.extensions.getExtension(SLANG_EXTENSION_ID);
     if (ext && pref !== 'own' && this.extension) {
       try {
-        const api: any = ext.isActive ? ext.exports : await ext.activate();
+        // Its activate() can stay pending for as long as the user leaves its own "install slang-server?" prompt open
+        // (0.3.3 awaits that prompt inside activate()): wait ACTIVATE_MS at most, then answer without it. When the
+        // activation does finish, the next request connects to it at once.
+        let api: any;
+        if (ext.isActive) { api = ext.exports; } else {
+          const activation = Promise.resolve(ext.activate());
+          const late = Symbol('late');
+          api = await Promise.race([activation, slangTimers.after(Slang.ACTIVATE_MS).then(() => late)]);
+          if (api === late) {
+            this.log(`source link: the slang extension has not finished activating after ${Slang.ACTIVATE_MS} ms (it may be waiting on its own prompt)`);
+            activation.then(() => {
+              this.log('source link: the slang extension finished activating; the next request uses it');
+              this.extensionReady = true;
+              this.resetConnection();
+            }, () => undefined);
+            this.unavailable = Slang.NOT_ACTIVATED;
+            if (pref === 'extension') { return undefined; }
+            const own = await this.ownTransport(cfg);
+            if (own) { this.fallback = true; }
+            return own;
+          }
+        }
         const client = api?.client;
         // The client starts asynchronously after activation.
         for (let i = 0; i < 100 && client && typeof client.isRunning === 'function' && !client.isRunning(); i++) {
@@ -233,6 +280,10 @@ export class Slang {
       }
     }
     if (pref === 'extension') { return undefined; } // (multi-root: only the extension's root has a link then)
+    return this.ownTransport(cfg);
+  }
+
+  private async ownTransport(cfg: vscode.WorkspaceConfiguration): Promise<Transport | undefined> {
     const root = this.root ?? vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
     if (!root) { return undefined; }
     const command = cfg.get<string>('slangServerPath') || 'slang-server';
@@ -241,14 +292,15 @@ export class Slang {
     const own = new OwnServerTransport(command, root, (s) => this.log('slang-server: ' + s));
     try { await own.request('workspace/executeCommand', { command: 'slang.getScope', arguments: [''] }); }
     catch (e) { this.log(`source link: slang-server did not start: ${e}`); own.dispose(); return undefined; }
+    this.unavailable = undefined;
     return own;
   }
 
-  dispose() { this.transport?.dispose?.(); this.transport = undefined; }
+  dispose() { this.transport?.dispose?.(); this.transport = undefined; this.fallback = false; this.extensionReady = false; }
 
   async command(name: string, arg?: unknown): Promise<any> {
     const t = await this.connect();
-    if (!t) { throw new SlangUnavailable(); }
+    if (!t) { throw new SlangUnavailable(this.unavailable); }
     return t.request('workspace/executeCommand', { command: name, arguments: arg === undefined ? [] : [arg] });
   }
 
@@ -346,7 +398,7 @@ export class Slang {
 
   private async lsp(method: string, params: unknown): Promise<any> {
     const t = await this.connect();
-    if (!t) { throw new SlangUnavailable(); }
+    if (!t) { throw new SlangUnavailable(this.unavailable); }
     return t.request(method, params);
   }
 
@@ -377,5 +429,5 @@ export class Slang {
 }
 
 export class SlangUnavailable extends Error {
-  constructor() { super('slang-server is not available: install the slang extension, or set vaporview.sourceLink.slangServerPath'); }
+  constructor(reason?: string) { super(reason ?? 'slang-server is not available: install the slang extension, or set vaporview.sourceLink.slangServerPath'); }
 }

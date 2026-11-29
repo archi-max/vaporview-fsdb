@@ -12,6 +12,9 @@ async function ready(what, files) {
   for (const f of files) if (!has(f)) { console.log(`SKIP ${what}: no ${f} (E2E_FSDB_DIR=${w.FSDB_DIR || 'unset'})`); return false; }
   return true;
 }
+// vscode-port: outsideWrites defaults to "none" (port copies computed); cases about the converter's unlinked
+// copies (the WCZ netlist, the no-value rows) open with the opt-out "unknown", then the setting is reset.
+const unknownOW = (fn) => async (...a) => { await w.setSetting('wisp.outsideWrites', 'unknown'); try { return await fn(...a); } finally { await w.setSetting('wisp.outsideWrites', undefined); } };
 const netlist = (uri, depth = 12, max = 5000) => vscode.commands.executeCommand('vaporview.e2e.netlist', String(uri), depth, max);
 async function values(uri, time, paths) {
   const r = await vscode.commands.executeCommand('waveformViewer.getValuesAtTime', { uri: String(uri), time, instancePaths: paths });
@@ -29,7 +32,7 @@ function corruptCopy(name, offset) {
 }
 
 module.exports = {
-  'wisp fsdb: FSDB values through wisp-helper equal the converter WCZ (netlist and values)': async () => {
+  'wisp fsdb: FSDB values through wisp-helper equal the converter WCZ (netlist and values)': unknownOW(async () => {
     // *.pl15.wcz: made from the same FSDB by the 15.7 converter (fsdb2wcz.sh) with its defaults, port links on, as
     // wisp-helper reads it. The 11-12 *.wcz carry no port links.
     const pairs = [['cc_cdc_fifo_gray.gate.fsdb', 'cc_cdc_fifo_gray.gate.pl15.wcz'], ['axi_cdc.gate.fsdb', 'axi_cdc.gate.pl15.wcz']];
@@ -54,7 +57,7 @@ module.exports = {
       console.log(`  DIAGNOSTIC ${f}: ${nf.vars.length} vars, ${paths.length} compared at 6 times (${compared} values), unverified answers ${ws.unverified}`);
       await closeAll();
     }
-  },
+  }),
 
   // vscode-port: task / function scopes ($scope function from a VCD, FSDB scope tag 0x2). The 0.1.0 helper
   // (wcz 15.12) refused the whole file ("unsupported scope tag 0x2"); 15.14+ reads them as scopes. Red on the 0.1.0
@@ -203,7 +206,7 @@ module.exports = {
     } finally { await w.setSetting('wisp.verifyStart', undefined); fs.rmSync(dir, { recursive: true, force: true }); }
   },
 
-  'wisp fsdb: declared signals without values are listed with the reason and add as "no value (<reason>)" rows': async () => {
+  'wisp fsdb: declared signals without values are listed with the reason and add as "no value (<reason>)" rows': unknownOW(async () => {
     if (!(await ready('fsdb unavailable', ['cc_cdc_fifo_gray.gate.fsdb']))) return;
     const uri = String(await open(vscode.Uri.file(path.join(w.FSDB_DIR, 'cc_cdc_fifo_gray.gate.fsdb'))));
     const nl = await netlist(uri);
@@ -222,7 +225,7 @@ module.exports = {
     assert.strictEqual((await w.state()).rows.length, before + 1, 'one no-value row added (bridge-novalue checks its text)'); // vscode-port
     console.log(`  DIAGNOSTIC ${un.length} vars without values, e.g. ${un[0].path}: ${un[0].unavailable.state}: ${un[0].unavailable.reason}`);
     await closeAll();
-  },
+  }),
 
   'wisp settings: workers, cache, port links, force log, direct-open mode reach the helper': async () => {
     if (!(await ready('settings', ['bigsoc25k.fsdb']))) return;
@@ -364,7 +367,11 @@ module.exports = {
       const vars = nl.vars.filter((v) => !v.unavailable && v.signalId >= 0).slice(0, 8);
       assert.ok(vars.length >= 2, 'signals to add');
       await w.add(uri, vars.map((v) => v.path));
-      const st = await until(async () => { const x = await w.state(); return x.rows.length && x.rows.every((r) => r.loaded) ? x : null; }, 'whole loads', 60000);
+      // (0.1.2: outsideWrites "none" by default: a computed copy the helper cannot compute ends as "no value (reason)", never loading for ever)
+      const st = await until(async () => { const x = await w.state(); return x.rows.length && x.rows.every((r) => r.loaded || r.noValue) ? x : null; }, 'whole loads', 60000)
+        .catch(async (e) => { const x = await w.state(); const ws0 = await w.wispState(uri); console.log('  DIAGNOSTIC whole loads not done: ' + JSON.stringify(x.rows.map((r) => [r.name, r.loaded, r.summary])) + ' vars ' + JSON.stringify(vars.map((v) => [v.path, v.signalId])) + ' computed ' + JSON.stringify(ws0.computed) + ' ow ' + ws0.outsideWrites); throw e; });
+      for (const r of st.rows.filter((x) => x.noValue)) assert.ok(/not computable|unreadable/.test(r.noValue), `row ${r.name}: a refused whole load gives its reason: ${r.noValue}`);
+      console.log(`  DIAGNOSTIC whole loads: ${st.rows.filter((r) => r.loaded).length} loaded, no value: ${JSON.stringify(st.rows.filter((r) => r.noValue).map((r) => [r.name, r.noValue]))}`);
       const summary = st.rows.filter((r) => r.summary);
       assert.ok(summary.length >= 1, 'at least one row is a summary: ' + JSON.stringify(st.rows.map((r) => [r.name, r.summary])));
       for (const r of st.rows) assert.strictEqual(r.summaryBadge, r.summary, `row ${r.name}: the "summary" marker shows exactly on summarised rows`);
@@ -462,8 +469,9 @@ module.exports = {
     try {
       for (const [b, want] of cases) {
         const fsdb = vscode.Uri.file(fsdbOf(b));
-        // 1. Not stated (default): the port copies are listed without values, and the reason names the setting.
-        await w.setSetting('wisp.outsideWrites', undefined);
+        // 1. "unknown" (the opt-out; 0.1.2 default is "none"): the port copies are listed without values, and the reason names the setting.
+        assert.strictEqual(vscode.workspace.getConfiguration('vaporview').inspect('wisp.outsideWrites').defaultValue, 'none', '0.1.2: computed by default');
+        await w.setSetting('wisp.outsideWrites', 'unknown');
         let uri = String(await open(fsdb));
         let nl = await netlist(uri, 12, 2000);
         const copies = nl.vars.filter((v) => v.unavailable && /values not linked/.test(v.unavailable.reason));

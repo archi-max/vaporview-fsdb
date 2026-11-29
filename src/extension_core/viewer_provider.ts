@@ -93,6 +93,9 @@ h2{color:var(--vscode-errorForeground);font-weight:600}code{word-break:break-all
 export class VaporviewDocumentCollection {
 
   private readonly _documents: Record<DocumentId, VaporviewDocument> = {};
+  // vscode-port: fired when a document is added, so an API call that names a viewer still opening can wait for it
+  private readonly _onDidAdd = new vscode.EventEmitter<VaporviewDocument>();
+  public readonly onDidAdd = this._onDidAdd.event;
   private _numDocuments = 0;
   public get numDocuments() {return this._numDocuments;}
 
@@ -121,6 +124,7 @@ export class VaporviewDocumentCollection {
   public add(documentId: DocumentId, document: VaporviewDocument) {
     this._documents[documentId] = document;
     this._numDocuments++;
+    this._onDidAdd.fire(document); // vscode-port
     vscode.commands.executeCommand('setContext', 'vaporview.documentCount', this._numDocuments);
   }
 
@@ -337,6 +341,8 @@ export class WaveformViewerProvider implements vscode.CustomEditorProvider<Vapor
   private lastActiveWebview: vscode.WebviewPanel | undefined;
   public e2ePanel(): vscode.WebviewPanel | undefined { return this.lastActiveWebview; } // vscode-port: e2e hook
   private lastActiveDocument: VaporviewDocument | undefined;
+  // vscode-port: documents whose openCustomDocument has not returned yet, by uri string
+  private readonly openingUris = new Map<string, Promise<VaporviewDocument>>();
   public get getActiveDocument(): VaporviewDocument | undefined {return this.activeDocument;}
   public get getLastActiveDocument(): VaporviewDocument | undefined {return this.lastActiveDocument;}
 
@@ -388,7 +394,23 @@ export class WaveformViewerProvider implements vscode.CustomEditorProvider<Vapor
     this.quickPick = new NetlistSearchQuickPick();
   }
 
+  // vscode-port: record the open while it runs (see openingUris); the body is upstream's
   async openCustomDocument(
+    uri: vscode.Uri,
+    openContext: { backupId?: string },
+    _token: vscode.CancellationToken,
+  ): Promise<VaporviewDocument> {
+    const key = uri.toString();
+    const opening = this.openCustomDocumentInner(uri, openContext, _token);
+    this.openingUris.set(key, opening);
+    try {
+      return await opening;
+    } finally {
+      if (this.openingUris.get(key) === opening) {this.openingUris.delete(key);}
+    }
+  }
+
+  private async openCustomDocumentInner(
     uri: vscode.Uri,
     openContext: { backupId?: string },
     _token: vscode.CancellationToken,
@@ -1122,22 +1144,55 @@ export class WaveformViewerProvider implements vscode.CustomEditorProvider<Vapor
     }
   }
 
-  public markerCommandHandler(e: SetMarkerArgs) {
+  // vscode-port: a marker set through the API right after an open waits for that viewer (its open, then
+  // its webview), and goes to the viewer it names, with that viewer's time scale and end time. Upstream posted to the
+  // last active webview with the last active document's metadata at once: during an open the marker was dropped, and
+  // a uri that was not the active viewer moved the active viewer's marker.
+  public async markerCommandHandler(e: SetMarkerArgs) {
 
     if (e.time === undefined) {return;}
 
-    const document = this.getDocumentFromCommandArgs(e);
+    const document = await this.resolveMarkerTarget(e);
     if (!document) {return;}
     if (document.uri.fsPath !== this.activeDocument?.uri.fsPath) {
       document.reveal();
     }
 
     const markerType = e.markerType || 0;
+    try { await document.whenWebviewInitialized(); } catch { return; } // closed before it loaded
+
+    const metadata = document.metadata;
+    let time = e.time;
     if (e.units !== undefined) {
-      this.setMarkerAtTimeWithUnits(e.time, e.units, markerType);
-    } else {
-      this.setMarkerAtTime(e.time, markerType);
+      const timeScale = metadata.timeScale;
+      const timeUnit  = scaleFromUnits(metadata.timeUnit);
+      if (!timeScale || !timeUnit) {return;}
+      time = Math.round(e.time * scaleFromUnits(e.units) / (timeUnit * timeScale));
     }
+    if (time < 0 || time > metadata.timeEnd) {return;}
+    document.postMessageToWebview({command: 'setMarker', time: time, markerType: markerType});
+  }
+
+  // vscode-port: the document a setMarker call means. One still opening is waited for (as long as its
+  // open takes); when none is open or opening yet (the call raced the open command itself), wait up to 10 s for one to be
+  // added. Then the upstream lookup, with its "Document not found" error.
+  private async resolveMarkerTarget(e: { uri?: string }): Promise<VaporviewDocument | undefined> {
+    const now = e.uri !== undefined ? this.documentCollection.getDocumentFromUri(e.uri) : (this.activeDocument || this.lastActiveDocument);
+    if (now) {return now;}
+    const opening = e.uri !== undefined ? this.openingUris.get(e.uri) : this.openingUris.values().next().value;
+    if (opening) {
+      await opening.catch(() => undefined);
+    } else {
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(() => { sub.dispose(); resolve(); }, 10000);
+        const sub = this.documentCollection.onDidAdd((d) => {
+          if (e.uri === undefined || d.uri.toString() === e.uri) { clearTimeout(timer); sub.dispose(); resolve(); }
+        });
+      });
+      const opened = e.uri !== undefined ? this.openingUris.get(e.uri) : undefined;
+      if (opened) {await opened.catch(() => undefined);}
+    }
+    return this.getDocumentFromCommandArgs(e);
   }
 
   public handleKeyBinding(e: unknown, keyCommand: string) {

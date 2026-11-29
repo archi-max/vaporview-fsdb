@@ -10,13 +10,20 @@ const os = require('os');
 const path = require('path');
 const { keepDesign } = require('./link-design-guard.cjs');
 
-const T = 7114890;
-const INST = 'ariane_tb.dut.i_ariane.i_cva6.gen_cache_wt.i_cache_subsystem.i_wt_dcache.i_wt_dcache_mem.gen_data_banks[0].i_data_sram.genblk1.data_sram.gen_cut[0].i_tc_sram_wrapper.i_tc_sram';
+const MEM = 'ariane_tb.dut.i_ariane.i_cva6.gen_cache_wt.i_cache_subsystem.i_wt_dcache.i_wt_dcache_mem';
+const SRAM = '.genblk1.data_sram.gen_cut[0].i_tc_sram_wrapper.i_tc_sram';
+// (0.1.2, #14) gen_tag_srams[4] at 3870: the demo sweep of 11-25 (before 7425e8c) reported "no value" where the dump
+// has one around this tag SRAM; regression case next to the data bank's
+const CASES = [
+  { label: 'data bank 0', inst: MEM + '.gen_data_banks[0].i_data_sram' + SRAM, T: 7114890 },
+  // (expected: the values the WCZ of the same run shows there, stored or through the wrapper's port connection)
+  { label: 'tag sram 4', inst: MEM + '.gen_tag_srams[4].i_tag_sram' + SRAM, T: 3870, expect: { addr_i: "8'hba", wdata_i: "64'h0000000000000000", be_i: "8'h3f" } },
+];
 const PORTS = ['addr_i', 'wdata_i', 'be_i'];
 const status = () => vscode.commands.executeCommand('vaporview.sourceLink.profileStatus');
 
-module.exports = keepDesign({
-  'Inline values , CVA6 FSDB: tc_sram addr_i / wdata_i / be_i read through the parent connection, never "no value"': async () => {
+async function sramCase({ label, inst: INST, T, expect }) {
+  {
     if (format !== 'fsdb' && format !== 'wcz') { console.log(`NOT RUN link-cva6-sram: FSDB / WCZ only (E2E_FORMAT=${format})`); return; }
     const ws = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? '';
     const buildFile = path.join(ws, 'cva6.f');
@@ -50,10 +57,18 @@ module.exports = keepDesign({
         throw new Error(`${e.message}; inline: ${JSON.stringify((vs || []).filter((x) => PORTS.includes(x.name)))}`);
       });
       const show = (x) => `${x.name} = ${x.noValue ? 'no value (' + x.reason + ')' : x.value + (x.reason ? ' (' + x.reason + ')' : ' (stored)')}`;
-      console.log(`  SRAMPORTS ${format}: ${PORTS.map((n) => show(pick(all, n)[0])).join('; ')}`);
+      console.log(`  SRAMPORTS ${format} ${label} @${T}: ${PORTS.map((n) => show(pick(all, n)[0])).join('; ')}`);
       for (const n of PORTS) {
-        for (const x of pick(all, n)) { assert.ok(!x.noValue && x.value, `${n}: a value through the parent connection, not "${x.value}" (${x.reason}): ${JSON.stringify(x)}`); }
+        for (const x of pick(all, n)) {
+          assert.ok(!x.noValue && x.value, `${n}: a value through the parent connection, not "${x.value}" (${x.reason}): ${JSON.stringify(x)}`);
+          if (expect) { assert.strictEqual(x.value, expect[n], `${n} @${T}: the same value as the WCZ of the run (${x.reason || 'stored'})`); }
+        }
       }
     } finally { await vscode.workspace.getConfiguration('vaporview.sourceLink').update('inlineValues', undefined, vscode.ConfigurationTarget.Global); }
-  },
+  }
+}
+
+module.exports = keepDesign({
+  'Inline values , CVA6 FSDB: tc_sram addr_i / wdata_i / be_i read through the parent connection, never "no value"': () => sramCase(CASES[0]),
+  'Inline values (0.1.2, #14), CVA6 FSDB: gen_tag_srams[4] tc_sram addr_i / wdata_i / be_i at 3870, never "no value"': () => sramCase(CASES[1]),
 });

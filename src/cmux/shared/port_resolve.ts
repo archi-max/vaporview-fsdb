@@ -19,7 +19,7 @@ export interface NoValue { noValue: true; reason: 'notDumped' | 'notComputable';
 export type PortValue = ResolvedPort | NoValue;
 export const isNoValue = (v: unknown): v is NoValue => !!v && (v as NoValue).noValue === true;
 
-export const MAX_PORT_DEPTH = 6;
+export const MAX_PORT_DEPTH = 10;
 export const RESOLVABLE_KINDS = ['portIn', 'portOut', 'assign', 'comb'];
 
 const WHY: Record<NotComputable, string> = {
@@ -40,6 +40,8 @@ export function viaText(kind: string, via: string): string {
 export class PortResolver {
   private active = new Set<string>();
   private cache = new Map<string, PortValue>();
+  /** resolutions stopped by the depth limit so far: a port that depends on one says so */
+  private depthHits = 0;
   /** Every signal resolved so far (path -> via text), for annotating steps and fan-in. */
   readonly resolved = new Map<string, string>();
   /** Every signal found to have no value (path -> why), likewise. */
@@ -54,15 +56,18 @@ export class PortResolver {
     const none = (why: NotComputable): NoValue => { const v: NoValue = { noValue: true, reason: 'notComputable', why, path }; this.noValues.set(path, v); return v; };
     // (not cached: a cycle or the depth limit is about this resolution, not the signal)
     if (this.active.has(path)) { return none('cycle'); }
-    if (this.active.size >= this.maxDepth) { return none('depth'); }
+    if (this.active.size >= this.maxDepth) { this.depthHits++; return none('depth'); }
     this.active.add(path);
     let out: PortValue;
     try {
+      const hits0 = this.depthHits;
       const st = await this.connectionOf(path, time);
       if (!st) { out = none('failed'); }
       else if (st.multiDriven) { out = none('noSingleDriver'); }
       else if (!RESOLVABLE_KINDS.includes(st.kind)) { out = none('notAConnection'); }
-      else if (st.inputsNoValue || typeof st.value !== 'string' || !st.value) { out = none('dependsOnNoValue'); }
+      // (a signal it depends on was past the depth limit: "more than 10 connections deep", not "depends on a signal
+      // with no value", so the port shows why)
+      else if (st.inputsNoValue || typeof st.value !== 'string' || !st.value) { out = none(this.depthHits > hits0 ? 'depth' : 'dependsOnNoValue'); }
       else {
         out = { value: st.value, via: viaText(st.kind, st.via), dumped: false };
         this.resolved.set(path, out.via); this.noValues.delete(path);

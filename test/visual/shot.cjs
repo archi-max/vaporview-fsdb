@@ -38,7 +38,9 @@ async function request(op) {
   fs.writeFileSync(tmp, JSON.stringify(Object.assign({ id }, op)));
   fs.renameSync(tmp, path.join(shotDir, `req-${id}.json`));
   const done = path.join(shotDir, `done-${id}.json`);
-  const end = Date.now() + 30000;
+  // vscode-port: 30 s ran out during a Mac stall (link-inline: "no answer to shot") while the server
+  // was still in page.screenshot; it now has its own 60 s timeout and answers with an error first.
+  const t0 = Date.now(), end = t0 + 90000;
   while (Date.now() < end) {
     if (fs.existsSync(done)) {
       const r = JSON.parse(fs.readFileSync(done, 'utf8')); fs.rmSync(done);
@@ -47,7 +49,7 @@ async function request(op) {
     }
     await sleep(50);
   }
-  throw new Error('shot channel: no answer to ' + op.op);
+  throw new Error(`shot channel: no answer to ${op.op} in ${Math.round((Date.now() - t0) / 1000)} s`);
 }
 const PW_KEYS = { Down: 'ArrowDown', Up: 'ArrowUp', Left: 'ArrowLeft', Right: 'ArrowRight', Return: 'Enter' };
 const backend = shotDir ? {

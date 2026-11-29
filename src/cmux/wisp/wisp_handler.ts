@@ -26,6 +26,7 @@ import { hostSearchText, useFormats } from './text_search';
 import { relayStreamedWindow, exactBytes } from './stream_relay';
 import { answerComputed, isComputed, WINDOW_ONLY, PointWindowCache, type ComputedRange } from './computed'; // vscode-port: outsideWrites none
 import { NameIndex, cachedIndex, keepIndex } from './name_index';
+import { ValueAtLane } from './value_lane'; // vscode-port
 import { classifySignalError, signalErrorStatus, computedNoValueText, signalNoteKind } from './signal_errors'; // vscode-port // vscode-port: Search Netlist index
 
 const NO_CHANGE_FROM_PREV = false; // see askValueAt
@@ -202,7 +203,8 @@ export class WispFormatHandler implements WaveformFileParser {
     this.log(`memory: plan budget ${env.RUN_PLAN_BUDGET_MB || 'helper default'} MB, worker bound ${wb || 'helper default (1024)'} MB, load-refusal line ${wb ? 2 * wb : 2048} MB (vaporview.wisp.planBudgetMB; wisp.env wins)`);
     // vscode-port: "outsideWrites": "none" (vaporview.wisp.outsideWrites) lets the helper compute unlinked port copies
     // resource scope: a folder's .vscode/settings.json describes the dumps in it (multi-root: the file's own folder)
-    const ow = vscode.workspace.getConfiguration('vaporview', this.uri).get<string>('wisp.outsideWrites') === 'none' ? 'none' : 'unknown';
+    // vscode-port (0.1.2, user): computed by default; only "unknown" (forces, deposits, C-code writes) opts out
+    const ow = vscode.workspace.getConfiguration('vaporview', this.uri).get<string>('wisp.outsideWrites') === 'unknown' ? 'unknown' : 'none';
     this.state.outsideWrites = ow;
     const {line} = await this.helper.request({cmd: 'open', file: this.uri.fsPath, ...(ow === 'none' ? {outsideWrites: 'none'} : {})});
     if (line.error) {
@@ -596,10 +598,14 @@ export class WispFormatHandler implements WaveformFileParser {
   // OFF: "prev null" is also what a 4-state reg that stays at its initial x gives
   // (a-trace/a tb_a.dut.acc: VCS writes no record for it), and the helper's var type ("wire" for both) cannot tell
   // 2-state from 4-state. Until the helper says itself (MAC-BOX request: noValue for no-record points), x stays x.
-  private async askValueAt(req: Record<string, any>, onId?: (id: number) => void): Promise<HelperReply> {
-    if (!NO_CHANGE_FROM_PREV || req.prev === true) {return this.ask(req, onId);}
+  // vscode-port: valueAt goes through the lane (value_lane.ts): big reads in chunks, one at a
+  // time, so a small read (the stopped line's values) never waits for a whole big one.
+  public readonly valueAtLane = new ValueAtLane();
+  private async askValueAt(req: Record<string, any>, onId?: (id: number) => void, isCancelled?: () => boolean): Promise<HelperReply> {
+    const viaLane = (r: Record<string, any>) => this.valueAtLane.run(r, (part) => this.ask(part, onId), isCancelled);
+    if (!NO_CHANGE_FROM_PREV || req.prev === true) {return viaLane(req);}
     const wantPrev = false;
-    const reply = await this.ask(wantPrev ? req : {...req, prev: true}, onId);
+    const reply = await viaLane(wantPrev ? req : {...req, prev: true});
     const res = reply.line && reply.line.result;
     if (!res || !Array.isArray(res.values) || !Array.isArray(res.prev) || res.prev.length !== res.values.length) {return reply;}
     const ids: number[] = Array.isArray(req.signalIds) ? req.signalIds : [];
@@ -631,7 +637,7 @@ export class WispFormatHandler implements WaveformFileParser {
     opts.signal?.addEventListener('abort', onAbort);
     try {
       const onId = (id: number) => { ids.push(id); if (opts.signal?.aborted) {helper.cancel(id);} };
-      const {line, bin} = req.cmd === 'valueAt' ? await this.askValueAt(req, onId) : await this.ask(req, onId, opts.onPartial);
+      const {line, bin} = req.cmd === 'valueAt' ? await this.askValueAt(req, onId, () => !!opts.signal?.aborted) : await this.ask(req, onId, opts.onPartial);
       if (gen !== this.generation) {return {error: 'reloaded', code: 'reloaded'};}
       this.noteReply(line, req);
       if (opts.signal?.aborted) {return {error: 'cancelled', code: 'cancelled'};}
@@ -787,8 +793,16 @@ export class WispFormatHandler implements WaveformFileParser {
       const h = line.result && line.result.signals && line.result.signals[0];
       let changes: [number, string][] = [];
       let min = 0, max = 1, summary = false;
+      let noValue: string | undefined;
       if (!h || h.error || !bin) {
-        this.log(`signal ${signalId}: ${line.error || (h && h.error) || 'no data'}`);
+        const err = String(line.error || (h && h.error) || 'no data');
+        this.log(`signal ${signalId}: ${err}`);
+        // vscode-port: the row says "no value (reason)", never x and never a row that stays loading (a computed
+        // port copy the helper cannot compute answers its whole load with an error; outsideWrites "none" is the default)
+        const c = this.state.computed;
+        const computed = !!c && signalId >= c.first && signalId < c.first + c.n;
+        const text = (computed && computedNoValueText(err)) || `no value (unreadable: ${err})`;
+        noValue = text.replace(/^no value \(/, '').replace(/\)$/, '');
       } else {
         // vscode-port: a summary drawn as if exact is a wrong answer: the row is marked and the user told once per file.
         if (!h.exact) {
@@ -802,7 +816,7 @@ export class WispFormatHandler implements WaveformFileParser {
         if (h.text && h.kind === 'real') {min = Number(h.min ?? 0); max = Number(h.max ?? 1);}
       }
       this.postMessageToWebview({
-        command: 'update-waveform-chunk', signalId, transitionDataChunk: changes, totalChunks: 1, chunkNum: 0, min, max, summary,
+        command: 'update-waveform-chunk', signalId, transitionDataChunk: changes, totalChunks: 1, chunkNum: 0, min, max, summary, noValue,
       } as unknown as ValueChangeDataChunk as unknown as Record<string, unknown>);
     }));
   }

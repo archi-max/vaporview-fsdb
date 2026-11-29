@@ -162,9 +162,11 @@ export class TraceCore {
     // cross (the same "no value" as before).
     // Exact here: nothing approximate but the target's own absence from the dump (valueTrust), and the run writes every
     // bit of it (final: the whole value, not the last part write).
-    const comb = st.driver.kind === 'proc' && st.driver.comb && st.valueTrust === 'exact' && typeof st.final === 'string';
+    // or, when the run's other statements read a value the dump lacks, exact on the writes that reach
+    // the target's bits (finalExact: CVA6 tag SRAMs, be_aligned exact while wdata_aligned's input has no value)
+    const comb = st.driver.kind === 'proc' && st.driver.comb && (st.valueTrust === 'exact' || st.finalExact === true) && typeof st.final === 'string';
     return { value: comb ? st.final : typeof st.predicted === 'string' ? st.predicted : undefined, kind: comb ? 'comb' : st.driver.kind, via: leaves.length ? leaves.join(', ') : (st.stmt && st.stmt.src) || p,
-      inputsNoValue: codes.includes('notDumped') || codes.includes('noValueCondition'), multiDriven: codes.includes('multiDriven') };
+      inputsNoValue: !(comb && st.finalExact === true) && (codes.includes('notDumped') || codes.includes('noValueCondition')), multiDriven: codes.includes('multiDriven') };
   }
   /** (shared entry) The value of a signal the dump lacks, through its connection. */
   resolvePortValue(p: string, time: number) { return this.ports.resolvePortValue(p, time); }

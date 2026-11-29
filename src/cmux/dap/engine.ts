@@ -567,14 +567,14 @@ export class DebugEngine {
       for (const v of vars) { this.requested.add(pathKey(v.path)); }
       // (the e2e profile: each read, its size, who asked, and how long it took)
       const caller = (new Error().stack || '').split('\n').slice(2, 6).map((l) => (/at (?:async )?([\w.]+)/.exec(l) || [])[1]).filter((x) => x && !/valuesAt|read$|readAt/.test(x))[0] || '?';
-      const t0 = Date.now(), entry = { n: vars.length, caller, at: t0, ms: -1 };
+      const t0 = Date.now(), entry = { n: vars.length, caller, at: t0, ms: -1, t: time }; // vscode-port: t = the sim time read (e2e profile)
       this.readLog.push(entry);
       try { return await this.valuesAtInner(vars, time); } finally { entry.ms = Date.now() - t0; }
     }
     return this.valuesAtInner(vars, time);
   }
 
-  readonly readLog: Array<{ n: number; caller: string; at: number; ms: number }> = [];
+  readonly readLog: Array<{ n: number; caller: string; at: number; ms: number; t?: number }> = [];
 
   private async valuesAtInner(vars: SignalMeta[], time: number): Promise<Array<string | undefined>> {
     const out: Array<string | undefined> = new Array(vars.length).fill(undefined);

@@ -8,7 +8,7 @@
     "color": "#202020",
     "theme": "dark"
   },
-  "version": "0.1.1",
+  "version": "0.1.2",
   "license": "GPL-3.0-only",
   "repository": "https://github.com/archi-max/vaporview-fsdb",
   "bugs": "https://github.com/archi-max/vaporview-fsdb/issues",
@@ -387,12 +387,12 @@
             "type": "string",
             "enum": ["unknown", "none"],
             "enumDescriptions": [
-              "Not stated: port copies the converter cannot link stay listed without values.",
-              "The run wrote no design signal from outside the logic (no force, deposit or C-code write): the helper computes those port copies from the dump's own description of the logic."
+              "The run may have forced, deposited or C-code-written design signals: port copies the converter cannot link stay listed without values.",
+              "Default. The run wrote no design signal from outside the logic (no force, deposit or C-code write): the helper computes those port copies from the dump's own description of the logic."
             ],
-            "default": "unknown",
+            "default": "none",
             "scope": "resource",
-            "description": "FSDB: whether the simulation wrote any design signal from outside the logic. \"none\" lets port copies without stored values be computed (reopen the file to apply)."
+            "description": "FSDB: whether the simulation wrote any design signal from outside the logic. Default \"none\": port copies without stored values are computed from the design's logic. Set \"unknown\" if the run forces or deposits signals or writes them from C code (reopen the file to apply)."
           },
           "vaporview.wisp.forceLog": {
             "type": "string",

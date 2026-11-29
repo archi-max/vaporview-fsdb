@@ -44,6 +44,7 @@ import { searchesBitPattern } from './value_format';
 import { aliasSearchSource } from './extra_formats';
 import { ActionType } from './event_handler';
 import { minOf, maxOf } from '../common/arrays'; // vscode-port
+import { cancelOrphanLoads } from './hybrid_orphans'; // vscode-port
 
 const BUCKETS = 1024;      // per tile: a tile spans 512..1024 CSS px at its level
 const WIDE_BUCKETS = 256;  // signals wider than 64 bits: a decimated 480-bit tile is ~4x smaller
@@ -348,6 +349,8 @@ export class WindowCache {
       this.subscribed = true;
       events.subscribe(ActionType.MarkerSet, (_t, markerType, dragging) => {if (!dragging) {this.schedulePrefetch(markerType);}});
       events.subscribe(ActionType.SignalSelect, () => this.schedulePrefetch(0));
+      // vscode-port: a deleted row's signal stops its whole load at once (after the rows are updated)
+      events.subscribe(ActionType.RemoveVariable, () => setTimeout(() => {this.cancelOrphans(); this.scheduleEnsure(0);}, 0));
     }
     (window as any).__vvPatterns = {toHostPattern, matchPattern};
   }
@@ -667,7 +670,8 @@ export class WindowCache {
   private askCounts() {
     if (!this.countSupported || this.countBusy) {return;}
     const now = performance.now();
-    const want = this.hybridOrder([...this.signals.values()].filter((s) => s.hybrid === 'unknown' && now >= s.hybridRetryAt && !this.settleIfV1(s)));
+    const shown = this.shownSignals(); // vscode-port: a removed row's signal is not counted again
+    const want = this.hybridOrder([...this.signals.values()].filter((s) => s.hybrid === 'unknown' && shown.has(s.signalId) && now >= s.hybridRetryAt && !this.settleIfV1(s)));
     if (want.length === 0) {return;}
     const solo = want.find((s) => s.hybridSolo);
     const group = solo ? [solo] : want.slice(0, COUNT_BATCH);
@@ -748,7 +752,8 @@ export class WindowCache {
 
   private startLoads() {
     const now = performance.now();
-    const ready = this.hybridOrder([...this.signals.values()].filter((s) => s.hybrid === 'known' && now >= s.hybridRetryAt && !this.settleIfV1(s)));
+    const shown = this.shownSignals(); // vscode-port
+    const ready = this.hybridOrder([...this.signals.values()].filter((s) => s.hybrid === 'known' && shown.has(s.signalId) && now >= s.hybridRetryAt && !this.settleIfV1(s)));
     const most = this.remote ? REMOTE_HYBRID_LOADS : HYBRID_LOADS; // vscode-port
     while (this.loadsBusy < most && ready.length > 0) {this.loadWhole(ready.shift()!);}
   }
@@ -815,7 +820,7 @@ export class WindowCache {
     reply.then(async ({result, bin}) => {
       if (gen !== this.generation) {return;}
       const [d] = await this.decodeSignals(result, bin || new Uint8Array(0), buckets);
-      if (gen !== this.generation || s.hybrid !== 'loading') {return;}
+      if (gen !== this.generation || s.hybrid !== 'loading' || s.loadQueryId !== id) {return;} // vscode-port: a stopped load's late reply
       if (!d || d.h.signalId !== s.signalId) {this.hybridLater(s, 'known'); return;}
       if (d.h.error) {final(); return;}
       if (d.err !== null || d.raw === null) {this.hybridLater(s, 'known'); return;}
@@ -826,10 +831,10 @@ export class WindowCache {
       this.unpend(s);
       this.promote(s, records, d.h.min ?? 0, d.h.max ?? 1, est);
     }, (e) => {
-      if (gen !== this.generation || s.hybrid !== 'loading') {return;}
+      if (gen !== this.generation || s.hybrid !== 'loading' || s.loadQueryId !== id) {return;} // vscode-port
       if (e && e.timedOut) {this.hybridLater(s, 'known');} else {final();}
     }).catch(() => {
-      if (gen === this.generation && s.hybrid === 'loading') {this.hybridLater(s, 'known');}
+      if (gen === this.generation && s.hybrid === 'loading' && s.loadQueryId === id) {this.hybridLater(s, 'known');} // vscode-port
     }).finally(() => {
       if (s.loadQueryId === id) {s.loadQueryId = null;}
       if (gen !== this.generation) {return;}
@@ -864,12 +869,35 @@ export class WindowCache {
     pushStat(this.stats.promoteMs, performance.now() - s.addedAt);
     this.rowsOf(s.signalId).forEach((item) => {
       labelsPanel.valueAtMarker[item.rowId] = item.getValueAtTime(viewerState.markerTime);
-      this.timed('whole.redrawVariable', s, records.length, () => events.redrawVariable(item.rowId));
       if (item.encoding === "Real") {item.min = min; item.max = max;}
       this.timed('whole.setValueFormat', s, records.length, () => rowHandler.setValueFormat(item.getWaveformData(), item.valueFormat, false));
+      this.promotedRows.add(item.rowId); // vscode-port: redrawn once per frame, below
     });
-    this.timed('whole.renderValueDisplay', s, records.length, () => labelsPanel.renderValueDisplay());
-    this.scheduleRedraw();
+    this.schedulePromoteRedraw();
+  }
+
+  // vscode-port: the redraws of whole loads installed before the next frame run once, in that
+  // frame: each promoted row redraws, then the value column renders once. Before, every install re-rendered all rows'
+  // values, and after 100 adds the page showed one ~200 ms long task (23-30 installs; the data size did not matter: a
+  // 25k-change budget left it at ~200 ms). Only promotes use this; a newly added row paints as before.
+  private promotedRows = new Set<RowId>();
+  private promoteRedrawPending = false;
+  private schedulePromoteRedraw() {
+    if (this.promoteRedrawPending) {return;}
+    this.promoteRedrawPending = true;
+    const gen = this.generation;
+    requestAnimationFrame(() => {
+      this.promoteRedrawPending = false;
+      const rows = [...this.promotedRows]; this.promotedRows.clear();
+      if (gen !== this.generation) {return;} // reloaded meanwhile: those rows are gone
+      const shown = rows.filter((rowId) => rowHandler.rowItems[rowId] !== undefined); // removed meanwhile: skipped
+      const t0 = performance.now();
+      shown.forEach((rowId) => events.redrawVariable(rowId));
+      labelsPanel.renderValueDisplay();
+      viewport.renderAllWaveforms();
+      const ms = performance.now() - t0;
+      if (ms > 50) {this.stats.slowSteps.push({step: 'whole.promoteRedraw', ms: Math.round(ms), signalId: -1, n: shown.length, width: 0}); if (this.stats.slowSteps.length > 30) {this.stats.slowSteps.shift();}}
+    });
   }
 
   private sendWindow(span: Tile[], priority: number, buckets: number, who: SignalWindows[]) {
@@ -892,12 +920,23 @@ export class WindowCache {
 
   // Signals no longer shown in any row drop their windows after a few seconds (M8). The
   // small SignalWindows record stays, so a row that comes back (undo, re-add) loads again.
-  private freeRemoved() {
+  private shownSignals(): Set<SignalId> {
     const shown = new Set<SignalId>();
     viewerState.displayedSignalsFlat.forEach((rowId) => {
       const item = rowHandler.rowItems[rowId];
       if (item instanceof NetlistVariable && item.signalId !== undefined) {shown.add(item.signalId);}
     });
+    return shown;
+  }
+
+  // vscode-port: see hybrid_orphans.ts
+  private cancelOrphans(shown = this.shownSignals()) {
+    return cancelOrphanLoads(this.signals.values(), shown, {unpend: (s) => this.unpend(s), cancelQuery: (id) => this.cancelQuery(id, 'cancelled')});
+  }
+
+  private freeRemoved() {
+    const shown = this.shownSignals();
+    this.cancelOrphans(shown); // vscode-port: at once; the windows below still wait 5 s
     const now = performance.now();
     this.signals.forEach((s) => {
       if (shown.has(s.signalId)) {s.orphanSince = null; return;}
