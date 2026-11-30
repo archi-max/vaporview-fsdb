@@ -7,7 +7,8 @@
 // Protocol (helper/README.md): one JSON request per line on stdin; replies as JSON lines on fd 3, a reply
 // with `binLength` is followed by that many raw bytes on the same descriptor. Replies can come in any order
 // (every request carries an id). Lines without a request id are events: `{"id":0,"ready":true,...}` at start,
-// and `{"event":"fileRefused",...}` when the lazy FSDB open's background check refuses the file.
+// and `{"event":"fileRefused",...}` when the lazy FSDB open's background check refuses the file, or
+// `{"event":"signalRefused","signalId":S,...}` when it refuses one signal whose rows were already sent .
 import { spawn, type ChildProcess } from 'child_process';
 
 export interface HelperReply { line: any; bin: Buffer | null; }
@@ -93,12 +94,22 @@ interface Pending {
   onPartial?: (r: HelperReply) => void;  // window {stream: true}: the helper's partial frames, as they come
 }
 
+// vscode-port: the helper (WCZ 00fcf097 on) is built for x86-64-v3; on an older CPU it exits with code 3 before
+// reading anything and writes one line to stderr ("wisp-helper: this build needs an x86-64 CPU with AVX2, ...").
+// Returns that line (the user's message), or null for any other exit.
+export function cpuRefusal(code: number | null, stderrTail: string): string | null {
+  if (code !== 3) {return null;}
+  const line = stderrTail.trim().split('\n').reverse().find((l) => /x86-64|CPU/.test(l));
+  return line ? line.trim() : null;
+}
+
 export class WispHelperProcess {
   private proc: ChildProcess | undefined;
   private next = 1;
   private pending = new Map<number, Pending>();
   private stderrTail = '';
   public dead: string | null = null;
+  public cpuRefused: string | null = null; // vscode-port: the helper's own line when this CPU cannot run it (exit 3)
   public pid: number | undefined;
   public readonly timeoutMs: number;
 
@@ -121,6 +132,9 @@ export class WispHelperProcess {
     proc.stdin!.on('error', (e: any) => this.fail(`wisp-helper stopped (${e.code || e.message})`));
     proc.on('error', (e: any) => this.fail(`wisp-helper could not start: ${e.message || e}`));
     proc.on('close', (code, signal) => {
+      // vscode-port: the x86-64-v3 helper exits 3 with one line on an older CPU: that line is the message
+      const cpu = cpuRefusal(code, this.stderrTail);
+      if (cpu) {this.cpuRefused = cpu; this.fail(cpu); return;}
       const tail = this.stderrTail.trim().split('\n').slice(-2).join(' | ');
       this.fail(`wisp-helper stopped (exit ${code ?? signal})${tail ? ': ' + tail : ''}`);
     });

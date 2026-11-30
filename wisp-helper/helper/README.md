@@ -1,8 +1,9 @@
 <!-- SPDX-License-Identifier: MIT -->
-<!-- doc: helper/README.md | written: 2026-11-26 -->
+<!-- doc: helper/README.md | written: 2026-11-30 -->
 # helper/: the waveform helper
+AI;DR: this page was written with AI and has not yet been reviewed by the maintainer.
 
-This page describes snapshot 15.17.
+This page describes snapshot 15.16.
 
 The helper, called Wisp, serves waveform data to viewers, scripts and agents over a pipe. Its program is
 `wisp-helper`, and its settings start with `WISP_`. It is one process with a thread pool. It opens a waveform file
@@ -90,6 +91,7 @@ Each request has a `cmd` field and an optional `id`, which the reply carries bac
 | `children` | `scopeOffsetIdx` (from `open`'s `top` or a parent reply's `scopes`) and `scopePath` (the scope's full name, needed to list its variables) | the scopes and variables under it |
 | `stats` | - | memory, threads, settings; an FSDB open's computed names |
 | `verify` | - | `ok` and `ms` after the whole-file check (below) |
+| `assertions` | `netlistId` (an assertion's, from `children`); `t0` and `t1` for a window | `words` and `records` (`[time, begin, word]` each, in the file's order) from the file's assertion records |
 | `window` | `signals`, `t0`, `t1` | the changes of each signal |
 | `valueAt` | `signalIds`, `t`, `prev` | `values`, and `prev` when set |
 | `count` | `signalIds`, `exact` | the change count of each signal; a computed signal is refused |
@@ -157,33 +159,42 @@ bits. A file the converter refuses for these does not open: the error has code `
 file cannot be read directly: ` followed by the converter's message. The open reads the declarations and index
 blocks, and no values.
 
-Values do not wait for the whole file. The first request for a signal decodes that signal with the converter's
-checks. A signal that fails gets `the converter refuses this signal: <message> (stored signal <name>)`, and the other
+Values do not wait for the whole file. A request decodes the records it needs, with the converter's checks on each
+record it reads. A signal that fails gets `the converter refuses this signal: <message> (stored signal <name>)`, and the other
 signals still answer.
 
 The whole-file check runs in the background. `WISP_VERIFY_START` sets when it starts:
-- `open` (the default): at the open;
+- `open`: at the open;
+- `reply` (the default): right after the helper sends its first value reply. From that reply until the check
+  ends, value replies carry `"verified": false`;
 - `idle:<seconds>` (0 to 86400): once the client has sent no request for that long. Every request starts the wait
   again;
 - `request`, or `off`: only on a `verify` request.
 
 Any other value of the setting refuses an FSDB open (`fileRefused`); a WCZ open ignores it. With
 `WISP_DIRECT_OPEN=full` or `scan`, the check still runs before the first value. `stats` gives `checkStart` (open,
-idle or request), `check` (`deferred` until it starts), `checkDone` (signals checked) and `idleChecks` (checks
+reply, idle or request), `check` (`deferred` until it starts), `checkDone` (signals checked) and `idleChecks` (checks
 started after the idle wait).
 
 What this means for requests:
 - until the check has passed, an answer can come from a file the converter would refuse as a whole. Every value
   reply carries `"verified"`, and it is `false` until the check has passed, in every mode;
 - a stream the converter refuses on its own shows as a normal signal in hierarchy replies until it is first read;
+- a request checks only the records it reads. When the background check later refuses a signal whose rows were
+  already sent (for example because of a record the request did not read), the helper sends one line:
+  `{"event":"signalRefused","signalId":<id>,"error":"<message>","code":"signalRefused"}`. It withdraws that
+  signal's rows in every answer sent before it, and later requests for the signal get the message. The other
+  signals are not affected;
+- a `window` reply gives a signal's `total` (its change count over the whole dump) only once the helper knows it:
+  after a read of the signal over the whole dump, after `count`, or after the background check has reached it.
+  `count` decodes the whole signal if it has to;
 - when the check refuses the file, the helper sends one line that answers no request:
   `{"event":"fileRefused","error":"<message>","code":"fileRefused","withdrawn":<n>,"msAfterOpen":<ms>}`. It withdraws
   the n answers given with `"verified": false`, and every later value request gets `fileRefused`;
 - `verify` starts the check at once if it has not started, in every mode, waits for it, and replies `{"ok": true,
   "ms": ...}`, or `fileRefused` with the message. A program that cannot take back an answer should send `verify` and
   wait, or use the full open;
-- while the check runs, the first read of each signal also runs that signal's check, and the background check uses
-  the same CPUs. How much this adds to a first read is not measured;
+- while the check runs, it uses the same CPUs as the requests. How much this adds to a first read is not measured;
 - while the check runs, its memory counts as part of the open, also when it starts after the open, and no value
   request is refused with `worker memory limit`.
 - the pages of the dump that the check reads are given back as it goes: every 64 signals the helper looks at its
@@ -225,9 +236,30 @@ requests on both are compared on the [benchmarks page](../docs/benchmarks.md) wh
 ### Computed signals on an FSDB open
 
 Port copies declared with `port copy: values not linked yet` can be computed from the dump's own description of the
-logic, over the window a request asks for. This needs `"outsideWrites": "none"` in the open request: your statement
-that the run wrote no design signal from outside the logic (no force, deposit or C-code write). Without it, those
+logic, over the window a request asks for. With `"outsideWrites": "none"` in the open request, your statement
+that the run wrote no design signal from outside the logic (no force, deposit or C-code write), they are computed by
+the rules for such a run. With `"outsideWrites": "unknown"`, those
 names stay with no values.
+
+`"outsideWrites": "effective"` (the default, also when the open does not give it) computes the same names by the effective rule of
+[docs/convert.md](../docs/convert.md#values-from-the-dump-alone), with no statement about the run: a name with its own
+stored changes takes them, a port copy whose stored changes start after the dump start is computed up to the first
+of them, and a name computed from a listed signal with no stored changes of its own is refused by name.
+Any other value of `outsideWrites` refuses the open. The work for a computed name starts with the first `window`
+request that asks for it, so the open takes the same time in all three settings.
+
+The three settings, one line each:
+- `"none"`: you state that the run wrote no design signal from outside the logic, and the names are computed by the
+  rules for such a run;
+- `"effective"` (the default): no statement about the run; the names are computed by the effective rule above;
+- `"unknown"`: no name is computed; the names stay with no values.
+
+`"computedRoutes"` (true by default) finds the inputs of computed names also through two routes that the default
+of `wcz-from-fsdb` uses: the third port-copy table and the port copies listed only for one signal stored without
+values (route options in [docs/convert.md](../docs/convert.md#values-from-the-dump-alone)). The dump's tail tuple
+table is read in both settings. `"computedRoutes": false` computes the names without the two routes, as the helper did
+before this setting. Any other value refuses the open. `stats` gives the setting as
+`computed.routes`.
 
 With it:
 - each such bit-vector name gets a signal id after the stored signals (`stats` gives `computed.firstId` and
@@ -241,8 +273,9 @@ With it:
 
 Memory:
 - the first computed request reads the dump's logic records once per open. Its memory is first estimated from the
-  file and checked against the memory left. If it does not fit, or the read fails, every computed name of that open
-  answers the reason by name until the file is opened again;
+  file and checked against the memory left. If it does not fit, the computed names of that request answer the reason
+  by name, and a later computed request estimates again. If the read fails, every computed name of that open answers
+  the reason by name until the file is opened again;
 - each request then uses the memory left at its start, half for the evaluation's caches and half for the rows it
   keeps. A name over that is refused by name (`rows over the memory room of this request`, `history over this
   request's memory room`).
@@ -256,13 +289,14 @@ sampled views on this path, as on the dump-alone route of
 | setting | default | what it does |
 |---|---|---|
 | `--workers N`, `WISP_WORKERS` | 4 | reader threads, 1 to 8 |
-| `--cache-mb MB` | 256 MiB cache; 1,024 MB read limit | the decoded-block cache, and the read limit (below) |
+| `--cache-mb MB` | 256 MiB cache; 2,048 MB read limit | the decoded-block cache, and the read limit (below) |
 | `WCB_BLOCK_LRU_MB` | 256 | the decoded-block cache; wins over `--cache-mb` |
-| `WISP_CACHE_MB` | 1,024 | the read limit only |
+| `WISP_CACHE_MB` | 2,048 | the read limit only |
+| `WISP_WORKER_RSS_MB` | the largest of 1,536, a quarter of the machine's memory, and twice `WCB_STORE_MB` (128) + 512 | the memory bound in MB. Over it, held rows are dropped; over twice it, a loading request is refused with `worker memory limit` |
 | `--text-budget-mb MB`, `WISP_TEXT_BUDGET_MB` | 16 MiB | the memory budget for string rows, at least 1; the option wins over the variable |
 | `WISP_DIRECT_OPEN` | `lazy` | `full` or `scan`: check the whole FSDB file before the first value. Any other value refuses the open |
 | `WISP_VERIFY_THREADS` | the CPUs the helper may use, at most 16 | threads for the FSDB checks |
-| `WISP_VERIFY_START` | `open` | when the whole-file check starts: `open`, `idle:<seconds>`, `request` or `off` (FSDB files) |
+| `WISP_VERIFY_START` | `reply` | when the whole-file check starts: `open`, `reply`, `idle:<seconds>`, `request` or `off` (FSDB files) |
 | `WISP_IDLE_RELEASE_MS` | 30000 | after this long with no request, gives back caches and resident pages; 0 never does |
 | `WISP_PORT_LINKS` | 1 | 0: no port copy is linked (FSDB files) |
 | `WISP_FULL_SCOPE` | 1 | 0: links stay on and no copy is linked, as the converter's setting (FSDB files) |
@@ -274,12 +308,22 @@ sampled views on this path, as on the dump-alone route of
 | `WCZ_INCLUDE`, `WISP_CONVERTER_DIR` | the repository's `include/` and FSDB converter | build paths for the WCZ reader headers and the FSDB reader |
 
 The read limit is the MB divided by the workers. With neither `--cache-mb` nor `WISP_CACHE_MB` given, each worker
-gets at least 256 MB. A port-link setting other than 0 or 1 refuses the open. WCZ files ignore the port-link
+gets at least 256 MB. With the defaults and 4 workers, one signal may use up to 512 MB, and the helper refuses a
+loading request once its memory passes twice `WISP_WORKER_RSS_MB` (3,072 MB on a machine with 6,144 MB of memory or less). A port-link setting other than 0 or 1 refuses the open. WCZ files ignore the port-link
 settings. The footers are those of the value sections.
 
 The memory bounds (`WISP_WORKER_RSS_MB` and the bounds derived from it) count resident memory less the mapped
 files' pages on Linux (the kernel can drop those clean pages at any time). `stats` gives this measure as `boundKB`
 and the whole resident size as `rssKB`. On macOS the bounds count the whole resident size.
+
+The helper checks the bound at the start of each loading request (`window`, `valueAt`, `edge`, `search`), so it
+limits the memory held between requests. Over the bound, held rows are dropped. Over twice the bound, the memory that
+the first computed request read for computed names is given back before anything is refused, and the request is
+answered if the process is then under twice the bound. The next computed request reads that memory again inside its
+own room, or answers its computed names' reasons by name. Inside a request, the memory it may add is the room left
+under twice the bound at its start; the computed names' records are checked against it by an estimate made before
+they are read. `stats` `memoryBound` gives `innerMB` and `hardMB` (the bound and twice it), `physMB` (the machine's
+memory the default comes from) and `computedReleases` (the times computed names' memory was given back).
 
 ## Layout and tests
 

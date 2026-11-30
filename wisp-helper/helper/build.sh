@@ -9,7 +9,13 @@ D=$(cd "$(dirname "$0")" && pwd -P)
 mkdir -p "$OUT"
 CXX=${CXX:-c++}
 CC=${CC:-cc}
-OPT=${OPT:--O2}
+# the optimisation flags: on Linux x86-64, -O3 -march=x86-64-v3 (CPUs with AVX2, BMI2 and FMA: Intel Haswell, AMD
+# Excavator or newer), with src/cpucheck.cpp compiled without -march so that an older CPU gets a plain message, not a
+# crash; elsewhere (arm64, macOS) -O2. OPT given: used as is (the CPU check is built when it holds -march=x86-64-v3).
+case "$(uname -s):$(uname -m)" in Linux:x86_64) OPT_DEF="-O3 -march=x86-64-v3";; *) OPT_DEF=-O2;; esac
+OPT=${OPT:-$OPT_DEF}
+CPUV3=; case " $OPT " in *" -march=x86-64-v3 "*) CPUV3=-DWISP_CPU_V3;; esac
+echo "flags $OPT${CPUV3:+ (with the CPU check)}"; printf '%s\n' "$OPT" > "$OUT/build-flags.txt"
 # the compiler floor, checked first: C++17 with floating-point std::to_chars (GCC 11 or newer; clang with such a library)
 printf '#include <charconv>\n#include <system_error>\nint main(){char b[40];double d=1.5;return std::to_chars(b,b+40,d,std::chars_format::scientific).ec==std::errc{}?0:1;}\n' > "$OUT/cc-check.cpp"
 $CXX -std=gnu++17 "$OUT/cc-check.cpp" -o "$OUT/cc-check" 2> "$OUT/cc-check.log" || { echo "$CXX cannot build the helper: it needs C++17 with floating-point std::to_chars (GCC 11 or newer). Compiler output: $OUT/cc-check.log"; exit 2; }
@@ -52,10 +58,13 @@ echo "build id $BID"
 echo "c++ src/main.cpp"
 $CXX -std=gnu++17 $OPT -pthread -Wall -Wextra -Wno-unused-parameter $INC -I"$D/src" -DWISP_BUILD_ID="\"$BID\"" -c "$D/src/main.cpp" -o "$OUT/main.o"
 wait $P1; [ -z "$P2" ] || wait $P2; [ -z "$P3" ] || wait $P3
-$CXX -pthread -o "$OUT/wisp-helper" "$OUT/main.o" "$OUT/lib.o" $EXTRA "$OUT/zstddec.o" -lz
+# the CPU check: no -march, no OPT (it must run on any x86-64 CPU)
+$CXX -std=gnu++17 -O2 $CPUV3 -c "$D/src/cpucheck.cpp" -o "$OUT/cpucheck.o"
+$CXX -pthread -o "$OUT/wisp-helper" "$OUT/cpucheck.o" "$OUT/main.o" "$OUT/lib.o" $EXTRA "$OUT/zstddec.o" -lz
 echo "built $OUT/wisp-helper"
 # the test build for tests/check.sh: the same core with its test settings compiled in (-DWISP_TEST_HOOKS); not shipped
 echo "c++ src/main.cpp (test settings)"
 $CXX -std=gnu++17 $OPT -pthread -Wall -Wextra -Wno-unused-parameter $INC -I"$D/src" -DWISP_BUILD_ID="\"$BID\"" -DWISP_TEST_HOOKS -c "$D/src/main.cpp" -o "$OUT/main-test.o"
-$CXX -pthread -o "$OUT/wisp-helper-test" "$OUT/main-test.o" "$OUT/lib.o" $EXTRA "$OUT/zstddec.o" -lz
+$CXX -std=gnu++17 -O2 $CPUV3 -DWISP_TEST_HOOKS -c "$D/src/cpucheck.cpp" -o "$OUT/cpucheck-test.o"
+$CXX -pthread -o "$OUT/wisp-helper-test" "$OUT/cpucheck-test.o" "$OUT/main-test.o" "$OUT/lib.o" $EXTRA "$OUT/zstddec.o" -lz
 echo "built $OUT/wisp-helper-test"

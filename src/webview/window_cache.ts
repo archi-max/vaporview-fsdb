@@ -142,6 +142,7 @@ class SignalWindows {
   solo      = false; // failed (alone or in a batch): ask for it alone until it succeeds
   denseZoom = 0;     // vscode-port: the zoom at which the helper said the history is over its memory room (0: none)
   noValue   = '';    // vscode-port: a refusal for the whole open (FOR_THIS_OPEN): drawn across the row, never asked again
+  refused   = false; // vscode-port: signalRefused: windows dropped, never asked again, late answers ignored
   // Hybrid mode: unknown -> asking -> known -> loading -> local (loaded whole), or windowed.
   hybrid: 'unknown' | 'asking' | 'known' | 'loading' | 'local' | 'windowed' = 'windowed';
   hybridTries   = 0;
@@ -421,6 +422,18 @@ export class WindowCache {
   }
 
   private unreadable(s: SignalWindows) {return s.fails >= FAIL_SHOW_AFTER;}
+
+  // vscode-port: the helper's whole-file check refused this signal (signalRefused): its windows are withdrawn
+  // and it is not asked again in this open (the rows themselves say "no value (reason)": data_manager.refuseSignal).
+  refuseSignal(signalId: SignalId, reason: string) {
+    const s = this.signals.get(signalId);
+    if (!s) {return;}
+    s.refused = true;
+    s.windows.clear(); s.bytes = 0; s.painted.clear(); s.scanKey = null;
+    s.noValue = 'no value (' + reason + ')'; s.failMsg = reason; s.fails = Math.max(s.fails, FAIL_SHOW_AFTER); s.solo = true; s.failUntil = Infinity;
+    this.inflight.forEach((f) => {if (f.signals.includes(signalId)) {f.signals = f.signals.filter((x) => x !== signalId);}});
+    this.scheduleRedraw();
+  }
 
   // A window request timed out: the helper is slow (busy, cold walks), not failing. Wait
   // longer before asking again (1 s doubling to a minute), but don't send the signal alone
@@ -1114,6 +1127,7 @@ export class WindowCache {
       const s = this.signals.get(h.signalId);
       if (!s || !f.signals.includes(h.signalId)) {return;}
       answered.add(s.signalId);
+      if (s.refused) {return;} // vscode-port: refused (signalRefused) while this answer was on its way
       if (s.hybrid === 'local') {return;} // loaded whole meanwhile (hybrid): windows not needed
       if (this.hybrid && typeof h.total === 'number') {this.decideCount(s, h.total);} // the helper knows its whole count
       if (err !== null || raw === null) {this.fail(s, err || 'no data', true, typeof (h as any).noValue === 'string' ? (h as any).noValue : undefined); return;}

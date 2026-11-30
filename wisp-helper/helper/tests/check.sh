@@ -34,7 +34,7 @@
 #     table both ways (the library's full pass, and the scope walk) and must report 0 differing ids with every var of the
 #     fixture known; valueAt for every id from 0 to the last netlist id + 1 answers the same with the shipped helper's
 #     table and with WISP_KNOWN_WALK=1 (the walk); the shipped helper ignores WISP_KNOWN_CHECK
-#  13 check start setting (on): WISP_VERIFY_START other than open, idle:<seconds> or request/off refuses an FSDB open
+#  13 check start setting (on): WISP_VERIFY_START other than open, reply, idle:<seconds> or request/off refuses an FSDB open
 #     (fileRefused, the setting's wording); each good value passes the setting (the header-probe file is then refused
 #     for its bytes, not for the setting); a WCZ open ignores it
 #  14 reserved scopes (with [wcz-from-vcd]): on a generated WCZ with a top-level $object_root (holding $hidden_class), a
@@ -70,6 +70,14 @@
 #     valueAt id 1 answers; valueAt id 3001 (signal 3000) gets "the file is damaged (INDEX page 3 checksum mismatch);
 #     run the full check of the file". WISP_INDEX_CHECK=whole refuses the open; any other value refuses it with the
 #     setting's wording
+#  22 memory bound defaults: with no memory setting in the environment, stats memoryBound after an open of the WCZ vector
+#     and a count is innerMB 1536 and hardMB 3072 (twice it); WISP_WORKER_RSS_MB=2048 gives 2048 and 4096
+#     (the machine's memory set to 4,000 MB with WISP_TEST_PHYS_MB, as the default follows the machine). The default
+#     follows the machine: 16,000 MB gives innerMB 4000 and hardMB 8000 (a quarter of it, twice that); 64,000 MB with
+#     WISP_WORKER_RSS_MB=2048 gives 2048 (the setting wins); with no injected size, physMB > 0 and innerMB is the larger
+#     of 1536 and a quarter of physMB
+#  23 computedRoutes: an open of the WCZ vector with "computedRoutes": false answers as without it; a non-boolean value
+#     is refused with the option's wording (the routes act on FSDB opens only: convert/fsdb/side/test_helper_computed.sh)
 # Usage: check.sh <wisp-helper> <on|off> <file.wcz> [wcz-from-vcd]
 # Prints PASS / FAIL / SKIP per case and a summary; exit 0 = no FAIL.
 set -u
@@ -254,13 +262,13 @@ else
     o=$(line "$(WISP_VERIFY_START="$v" ask '{"id":1,"cmd":"open","file":"'"$T/g1.bin"'"}')" 1)
     [[ "$o" == *'"code":"fileRefused"'* && "$o" == *"WISP_VERIFY_START must be open, idle:<seconds>"* ]] && n=$((n+1)) || echo "  13 bad '$v': ${o:0:200}"
   done
-  for v in open idle:0 idle:2.5 request off; do
+  for v in open reply idle:0 idle:2.5 request off; do
     o=$(line "$(WISP_VERIFY_START="$v" ask '{"id":1,"cmd":"open","file":"'"$T/g1.bin"'"}')" 1)
     [[ "$o" == *'"code":"fileRefused"'* && "$o" != *"WISP_VERIFY_START"* ]] && n=$((n+1)) || echo "  13 good '$v': ${o:0:200}"
   done
   o=$(line "$(WISP_VERIFY_START=later ask '{"id":1,"cmd":"open","file":"'"$W"'"}')" 1)
   [[ "$o" == *'"result"'* ]] && n=$((n+1)) || echo "  13 WCZ open with a bad setting: ${o:0:200}"
-  [ $n = 12 ] && ok "13 check start setting: 6 bad values refuse an FSDB open by the setting, 5 good values pass it, WCZ ignores it" || bad "13 check start setting: $n of 12"
+  [ $n = 13 ] && ok "13 check start setting: 6 bad values refuse an FSDB open by the setting, 6 good values pass it, WCZ ignores it" || bad "13 check start setting: $n of 13"
 fi
 # 14
 if [ -z "$V2W" ] || [ ! -x "$V2W" ]; then echo "SKIP 14 reserved scopes: no wcz-from-vcd given"
@@ -381,4 +389,31 @@ else
     && ok "21 INDEX page checks: opens by default, id 1 answers, id 3001 (its entry on damaged page 3) fails with the damage message; whole refuses the open; a bad value refuses with the setting's wording" \
     || bad "21 INDEX page checks: $(printf '%s' "$r20" | tr '\n' ' ' | cut -c1-300) | whole ${w20:0:120} | bad value ${x20:0:120}"
 fi
+# 22 memory bound defaults
+mbq() { printf '%s\n' '{"id":1,"cmd":"open","file":"'"$W"'"}' '{"id":2,"cmd":"count","signalIds":[1]}' '{"id":3,"cmd":"stats"}' \
+  | env -u WISP_WORKER_RSS_MB -u WISP_CACHE_MB -u WCB_STORE_MB -u WISP_RSS_HEADROOM_MB -u WCB_BLOCK_LRU_MB "$@" "$H" 3>&1 1>/dev/null 2>/dev/null | grep '"id":3[,}]' | grep -o '"memoryBound":{[^}]*}'; }
+m0=$(mbq WISP_TEST_PHYS_MB=4000); m1=$(mbq WISP_TEST_PHYS_MB=4000 WISP_WORKER_RSS_MB=2048)
+[[ "$m0" == *'"innerMB":1536,"hardMB":3072,'* && "$m1" == *'"innerMB":2048,"hardMB":4096,'* ]] \
+  && ok "22 memory bound defaults: $m0; WISP_WORKER_RSS_MB=2048: $m1" || bad "22 memory bound defaults: ${m0:-no memoryBound} | 2048: ${m1:-no memoryBound}"
+m2=$(mbq WISP_TEST_PHYS_MB=16000); m3=$(mbq WISP_TEST_PHYS_MB=64000 WISP_WORKER_RSS_MB=2048); m4=$(mbq)
+p4=$(printf '%s' "$m4" | grep -o '"physMB":[0-9]*' | cut -d: -f2); i4=$(printf '%s' "$m4" | grep -o '"innerMB":[0-9]*' | cut -d: -f2)
+w4=$(( ${p4:-0} / 4 > 1536 ? ${p4:-0} / 4 : 1536 ))
+[[ "$m2" == *'"innerMB":4000,"hardMB":8000,'* && "$m3" == *'"innerMB":2048,"hardMB":4096,'* && "${p4:-0}" -gt 0 && "${i4:-x}" =~ ^($w4|$((w4-1))|$((w4+1)))$ ]] \
+  && ok "22 memory bound follows the machine: 16,000 MB: $m2; 64,000 MB + WISP_WORKER_RSS_MB=2048: $m3; this machine: $m4" \
+  || bad "22 memory bound follows the machine: 16,000 MB ${m2:-none} | 64,000 MB + 2048 ${m3:-none} | this machine ${m4:-none} (want innerMB $w4)"
+# 23 computedRoutes
+r0=$(ask '{"id":1,"cmd":"open","file":"'"$W"'"}' '{"id":2,"cmd":"valueAt","signalIds":[1],"t":0,"prev":false}' | grep '"id":2[,}]' | sed 's/"ms":[0-9.e+-]*//')
+r1=$(ask '{"id":1,"cmd":"open","file":"'"$W"'","computedRoutes":false}' '{"id":2,"cmd":"valueAt","signalIds":[1],"t":0,"prev":false}' | grep '"id":2[,}]' | sed 's/"ms":[0-9.e+-]*//')
+r2=$(ask '{"id":1,"cmd":"open","file":"'"$W"'","computedRoutes":"no"}' | grep '"id":1[,}]')
+[[ -n "$r0" && "$r0" == *'"result"'* && "$r1" == "$r0" && "$r2" == *'computedRoutes must be true or false'* ]] \
+  && ok "23 computedRoutes: false answers as the default on a WCZ file; a non-boolean value is refused" || bad "23 computedRoutes: ${r0:0:120} | ${r1:0:120} | ${r2:0:160}"
+# 24 the CPU check of an x86-64-v3 build (build.sh, src/cpucheck.cpp): a CPU without the x86-64-v3 instructions gets one
+# plain line and exit status 3 before anything else runs (the test build answers as such a CPU with WISP_TEST_CPU_MISSING=1)
+BF=$(cat "$(dirname "$H")/build-flags.txt" 2>/dev/null)
+if [[ " $BF " == *" -march=x86-64-v3 "* ]]; then
+  e=$(WISP_TEST_CPU_MISSING=1 "$HT" < /dev/null 2>&1 >/dev/null 3>/dev/null); rc=$?
+  r=$(ask '{"id":1,"cmd":"open","file":"'"$W"'"}' | grep '"id":1[,}]')
+  [[ $rc = 3 && "$e" == "${HT##*/}: this build needs an x86-64 CPU with AVX2, BMI2 and FMA"* && $(printf '%s\n' "$e" | wc -l) = 1 && "$r" == *'"result"'* ]] \
+    && ok "24 CPU check ($BF): a CPU without x86-64-v3 gets one line and exit 3; this CPU opens a file" || bad "24 CPU check ($BF): rc $rc: ${e:0:200} | ${r:0:120}"
+else echo "SKIP 24 CPU check: this build has no -march=x86-64-v3 (${BF:-no build-flags.txt})"; fi
 echo "check-helper ($M): $pass pass, $fails fail"; [ $fails = 0 ]

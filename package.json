@@ -8,7 +8,7 @@
     "color": "#202020",
     "theme": "dark"
   },
-  "version": "0.1.2",
+  "version": "0.1.3",
   "license": "GPL-3.0-only",
   "repository": "https://github.com/archi-max/vaporview-fsdb",
   "bugs": "https://github.com/archi-max/vaporview-fsdb/issues",

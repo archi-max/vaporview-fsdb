@@ -630,6 +630,7 @@ export class VscodeWrapper {
       case 'remove-group':          {rowHandler.removeSignalGroup(message.groupId, message.recursive); break;}
       case 'remove-separator':      {rowHandler.removeVariable(undefined, message.rowId, message.removeAllSelected); break;}
       case 'update-waveform-chunk': {dataManager.updateWaveformChunk(message); break;}
+      case 'wisp-signal-refused':   {windowCache.refuseSignal(message.signalId, String(message.noValue)); dataManager.refuseSignal(message.signalId, String(message.noValue)); break;} // vscode-port
       case 'update-waveform-chunk-compressed': {dataManager.updateWaveformChunkCompressed(message); break;}
       case 'update-enum-chunk':     {dataManager.updateEnumChunk(message); break;}
       case 'handle-keypress':       {this.externalKeyDownHandler(message); break;}

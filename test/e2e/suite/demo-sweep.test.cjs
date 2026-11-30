@@ -167,12 +167,21 @@ function differs(truth, got) {
 // a signal with no dump value and no computable one shows "no value" with a reason, never x.
 // `dv`: the dump's answer ({value} directly or through the port connection), or null when it has none.
 const isNoValue = (v) => v === undefined || v === null || v === '' || /no value|not in the dump|not computable/i.test(String(v));
+// (lead 11-26, ) In an unset arm (the helper runs outsideWrites unknown) with no design for the folder, a port copy
+// the helper doesn't compute has no link to its connection: "no value (reason)" is the right answer there, though the
+// truth (outsideWrites none) has the helper's computed copy. Counted as noValueWithReason, not a violation. Not when a
+// design is loaded (the resolver must answer "via <conn>"), and not a bare "no value" without a reason.
+const judgeCtx = { unsetNoDesign: false, noValueWithReason: 0 };
+const reasonedNoValue = (v) => /^no value \((?!unreadable)[^)]+\)/i.test(String(v || '').trim());
 function judge(dv, shown) {
   if (dv && dv.value === UNKNOWN) { truthUnknown++; return null; }
   if (!dv) { return isNoValue(shown) ? null : (hasXZ(String(shown)) && (isBits(shown) || (shownValue(shown) || {}).x) ? 'x-for-signal-without-value' : null); }
   // (tag rule: a port copy's "no value (port copy: …)" / "(not computable: …)" under outsideWrites unknown
-  // is the known class; no value with no reason, or any other reason, is not)
-  if (isNoValue(shown)) { return /no value \((port copy|not computable)\b/i.test(String(shown)) ? 'novalue-portcopy' : 'novalue-where-dump-has-value'; }
+  // is the known class; no value with no reason, or any other reason, is not; unset + no design: a reasoned no value is right)
+  if (isNoValue(shown)) {
+    if (judgeCtx.unsetNoDesign && reasonedNoValue(shown)) { judgeCtx.noValueWithReason++; return null; }
+    return /no value \((port copy|not computable)\b/i.test(String(shown)) ? 'novalue-portcopy' : 'novalue-where-dump-has-value';
+  }
   return differs(dv.value, shown);
 }
 
@@ -342,7 +351,23 @@ function sweep(folder, format) {
       const uri = await openDump(file);
       const traceState = async () => { try { return await vscode.commands.executeCommand('vaporview.e2e.traceState'); } catch { return null; } };
       // what the extension's helper runs with (outsideWrites as the helper got it)
-      try { const ws = await vscode.commands.executeCommand('vaporview.e2e.wispState', uri); log({ wispState: ws, folder: folder.name, format, settingOutsideWrites: settings['vaporview.wisp.outsideWrites'] }); console.log(`  wispState ${folder.name} ${format}: ${JSON.stringify(ws).slice(0, 400)}`); } catch (e) { log({ wispStateError: String(e) }); }
+      let ws = null;
+      try { ws = await vscode.commands.executeCommand('vaporview.e2e.wispState', uri); log({ wispState: ws, folder: folder.name, format, settingOutsideWrites: settings['vaporview.wisp.outsideWrites'] });
+        // (the helper's mode and computed set in full; the rest of the state cut short)
+        console.log(`  wispState ${folder.name} ${format}: outsideWrites=${JSON.stringify(ws && ws.outsideWrites)} computed=${JSON.stringify(ws && ws.computed)} rest=${JSON.stringify(Object.assign({}, ws, { outsideWrites: undefined, computed: undefined })).slice(0, 300)}`); } catch (e) { log({ wispStateError: String(e) }); }
+      // the unset-without-design judging (see judgeCtx): the helper in unknown mode, and the folder names no design for tracing
+      // "no design" is what trace.prepare reported for THIS file, not the folder's settings.json: a folder whose
+      // settings name trace.designArgs but whose file still reports noDesign is a setup error (the settings did not reach
+      // the product), flagged as such and never counted as a product pass or fail.
+      let prep0 = null;
+      try { prep0 = await until(async () => { const x = ((await traceState()) || {}).prep; return x && x.uri === String(uri) && x.state !== 'loading' ? x : null; }, 'trace.prepare on open', 60000, 200); } catch { prep0 = ((await traceState()) || {}).prep || null; }
+      const prepNoDesign = !!prep0 && prep0.reason === 'noDesign';
+      const setupError = prepNoDesign && !!settings['vaporview.trace.designArgs'];
+      judgeCtx.unsetNoDesign = !!ws && ws.outsideWrites === 'unknown' && prepNoDesign && !setupError;
+      judgeCtx.noValueWithReason = 0;
+      stats.setupError = setupError ? 'folder settings name trace.designArgs but trace.prepare reported noDesign for this file: the settings did not apply' : null;
+      log({ judging: { folder: folder.name, format, unsetNoDesign: judgeCtx.unsetNoDesign, setupError, designArgs: settings['vaporview.trace.designArgs'] || null, prep: prep0 } });
+      if (setupError) { console.log(`  SETUP ERROR demo-sweep ${folder.name} ${format}: ${stats.setupError}`); }
       // A signal the dump doesn't have (a port copy): the dump's value of what its port is connected to, when that is a
       // plain signal (the design model's answer for the port: Trace Driver's portIn step). null: not resolvable.
       const conns = new Map();
@@ -522,11 +547,13 @@ function sweep(folder, format) {
       try { await stopDebugger(); } catch {}
       truth.close();
     }
+    stats.unsetNoDesign = judgeCtx.unsetNoDesign; stats.noValueWithReason = judgeCtx.noValueWithReason;
     stats.truthUnknown = truthUnknown; truthUnknown = 0; stats.truthUnknownSignals = unknownSeen.size; unknownSeen.clear(); stats.truthRestarts = truth.restarts ? truth.restarts() : 0;
     const summary = Object.assign({ folder: folder.name, format, violations: violations.length }, stats);
     log({ summary });
     console.log(`  DIAGNOSTIC demo-sweep ${folder.name} ${format}: ${JSON.stringify(summary)}`);
     const kinds = {}; for (const v of violations) { kinds[v.kind] = (kinds[v.kind] || 0) + 1; }
+    if (stats.setupError) { throw new Error(`SETUP ERROR (not a product result): ${stats.setupError}; ${violations.length} violations not judged as product results`); }
     if (violations.length) { throw new Error(`${violations.length} violations ${JSON.stringify(kinds)}; first: ${JSON.stringify(violations.slice(0, 3))}`); }
   };
 }

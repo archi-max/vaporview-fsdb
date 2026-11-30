@@ -26,6 +26,7 @@ import { hostSearchText, useFormats } from './text_search';
 import { relayStreamedWindow, exactBytes } from './stream_relay';
 import { answerComputed, isComputed, WINDOW_ONLY, PointWindowCache, type ComputedRange } from './computed'; // vscode-port: outsideWrites none
 import { NameIndex, cachedIndex, keepIndex } from './name_index';
+import { parseSignalRefused, RefusedSignals } from './signal_refused'; // vscode-port
 import { ValueAtLane } from './value_lane'; // vscode-port
 import { classifySignalError, signalErrorStatus, computedNoValueText, signalNoteKind } from './signal_errors'; // vscode-port // vscode-port: Search Netlist index
 
@@ -183,6 +184,7 @@ export class WispFormatHandler implements WaveformFileParser {
     Object.assign(this.state, {refused: null, withdrawn: 0, unverified: 0, signalErrors: [], status: '', relayed: 0, cancels: 0, nativeStream: false, streamedWindows: 0, partialFrames: 0, textSearches: 0, windows: 0, windowsDeflateCounts: 0});
     this.errorShown = false;
     this.damagedErrors = []; this.unreadableErrors.clear(); this.unknownErrors.clear(); this.noteErrors.clear(); this.state.statusLevel = ''; // vscode-port
+    this.refusedSignals.clear(); // vscode-port
     this.statusItem?.hide();
     const found = locateHelper(this.extensionPath);
     if (!found.path) {
@@ -206,12 +208,17 @@ export class WispFormatHandler implements WaveformFileParser {
     // vscode-port (0.1.2, user): computed by default; only "unknown" (forces, deposits, C-code writes) opts out
     const ow = vscode.workspace.getConfiguration('vaporview', this.uri).get<string>('wisp.outsideWrites') === 'unknown' ? 'unknown' : 'none';
     this.state.outsideWrites = ow;
-    const {line} = await this.helper.request({cmd: 'open', file: this.uri.fsPath, ...(ow === 'none' ? {outsideWrites: 'none'} : {})});
+    // vscode-port: sent in both cases: from WCZ 00fcf097 an open without it means "effective" (computed names on),
+    // so the "unknown" opt-out has to be said
+    const {line} = await this.helper.request({cmd: 'open', file: this.uri.fsPath, outsideWrites: ow});
     if (line.error) {
       const name = path.basename(this.uri.fsPath);
-      const msg = line.code === 'fileRefused'
+      const cpu = this.helper.cpuRefused; // vscode-port: this CPU cannot run the helper build: its own line
+      const msg = cpu ? `${name} could not be opened: ${cpu}`
+        : line.code === 'fileRefused'
         ? refusalMessage(name, String(line.error), env.RUN_PLAN_BUDGET_MB)
         : `${name} could not be opened by wisp-helper: ${line.error}`;
+      if (cpu) {this.setStatus('$(error) Waveform helper cannot run on this CPU', msg);}
       if (line.code === 'fileRefused') {this.state.refused = String(line.error); this.setStatus('$(error) Waveform refused', msg);}
       this.showError(msg, PLAN_LIMIT.test(String(line.error)) ? PLAN_SETTING : undefined);
       this.helper.close();
@@ -423,8 +430,29 @@ export class WispFormatHandler implements WaveformFileParser {
   // ---- reply checks: refusals, unverified answers, per-signal errors ----
   private onEvent(e: any) {
     if (e.event === 'fileRefused') {this.onRefused(String(e.error || 'refused'), Number(e.withdrawn) || 0);}
+    else if (e.event === 'signalRefused') {this.onSignalRefused(e);}
     else {this.log('event ' + JSON.stringify(e));}
   }
+
+  // vscode-port: the whole-file check refused ONE signal whose rows were already sent (signal_refused.ts). Like
+  // fileRefused, for that signal only: the viewer drops its rows' values and draws "no value (<reason>)"; the host's
+  // point answers are dropped; later whole loads of it answer the reason without asking. Other signals are untouched.
+  private refusedSignals = new RefusedSignals();
+  private onSignalRefused(e: any) {
+    const r = parseSignalRefused(e);
+    if (!r) {this.log('event ' + JSON.stringify(e)); return;}
+    if (!this.refusedSignals.note(r.signalId, r.reason)) {return;}
+    this.log(`signal ${r.signalId} refused by the whole-file check: ${r.error}`);
+    this.pointWindows.clear();
+    this.postMessageToWebview({command: 'wisp-signal-refused', signalId: r.signalId, noValue: r.reason});
+    const n = this.refusedSignals.size;
+    if (this.state.refused === null && this.state.statusLevel !== 'error') {
+      this.state.statusLevel = 'warning';
+      this.setStatus(`$(warning) ${n} signal${n === 1 ? '' : 's'} refused`, `${path.basename(this.uri.fsPath)}: the reader's whole-file check refused ${n === 1 ? 'a signal' : n + ' signals'} after its values were shown (last: ${r.error}). Those rows now say "no value"; the other signals are not affected.`, 'warning');
+    }
+  }
+  /** e2e / tests: the reason a signal was refused in this open (signalRefused), if it was. */
+  public signalRefusedReason(signalId: number): string | undefined { return this.refusedSignals.reason(signalId); }
 
   // The file is refused (the lazy open's whole-file check, or any reply with code fileRefused). Everything
   // already shown stays: the viewer keeps its rows and loaded values; new reads fail.
@@ -788,6 +816,11 @@ export class WispFormatHandler implements WaveformFileParser {
     const t1 = Math.max(1, this.metadata.timeEnd + 1);
     await Promise.all(signalIdList.map(async (signalId) => {
       const info = this.signalInfo.get(signalId) || {width: 1, text: false};
+      const refused = this.refusedSignals.reason(signalId); // vscode-port: refused in this open: not asked again
+      if (refused !== undefined) {
+        this.postMessageToWebview({command: 'update-waveform-chunk', signalId, transitionDataChunk: [], totalChunks: 1, chunkNum: 0, min: 0, max: 1, summary: false, noValue: refused});
+        return;
+      }
       const {line, bin} = await this.helper!.request({cmd: 'window', signals: [{signalId, width: info.width}], t0: 0, t1, buckets: wholeBuckets()});
       this.noteReply(line);
       const h = line.result && line.result.signals && line.result.signals[0];
@@ -928,6 +961,7 @@ export class WispFormatHandler implements WaveformFileParser {
     this.topReply = [];
     this.copies.clear();
     this.windowOnly.clear(); // vscode-port
+    this.refusedSignals.clear(); // vscode-port
     this.computedReady = false;
     this.pointWindows.clear();
     this.signalInfo.clear();

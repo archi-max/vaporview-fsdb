@@ -46,8 +46,9 @@ export function formatInlineValue(bitsIn: string, width: number, radix = 'hexade
  *  from the full reason); the full reason goes in the hover. `reason`: the reader's / resolver's text, e.g. "no value
  *  (port copy: values not linked yet)", "no value (not in the dump)", "computed names need about 3197 MiB ... memory
  *  room ...", "no value (not computable: no single driver)". */
-export function noValueTag(reason: string): 'port copy' | 'not in dump' | 'memory' | 'not computable' {
+export function noValueTag(reason: string): 'port copy' | 'not in dump' | 'memory' | 'not computable' | 'refused' {
   const r = String(reason || '').toLowerCase();
+  if (/^refused by the file check/.test(r)) { return 'refused'; } // vscode-port: signalRefused
   if (/port copy/.test(r)) { return 'port copy'; }
   if (/memory (room|bound)|\bmib\b/.test(r)) { return 'memory'; }
   if (/not in (the )?dump|not dumped|notdumped|no change recorded|no value at this time/.test(r)) { return 'not in dump'; }
@@ -58,4 +59,4 @@ export function noValueInline(name: string, reason: string): string {
   return `${name} = no value (${noValueTag(reason)})`;
 }
 /** One quiet-text entry that is a no value ("name = no value (tag)"). */
-export const NO_VALUE_ENTRY = /^[\w$.[\]]+ = no value \((port copy|not in dump|memory|not computable)\)$/;
+export const NO_VALUE_ENTRY = /^[\w$.[\]]+ = no value \((port copy|not in dump|memory|not computable|refused)\)$/;

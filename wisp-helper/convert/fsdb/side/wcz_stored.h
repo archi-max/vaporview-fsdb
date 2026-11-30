@@ -36,10 +36,13 @@ struct WczStored final : LeafSource {
     const auto &D = r.dict(); tsExp = r.header().tsExp; tsMult = r.header().tsMult; tBegin = r.header().tBegin; tEnd = r.horizon() == wcz::NONE64 ? r.header().tBegin : r.horizon();
     std::vector<std::string> path_(D.scopes.size());
     for (size_t i = 0; i < D.scopes.size(); i++) { auto &s = D.scopes[i]; path_[i] = (s.parent == wcz::NONE32 ? std::string() : path_[s.parent] + ".") + D.strs[s.name]; }
-    static const std::regex RG("\\[-?\\d+:-?\\d+\\]$");
     for (const auto &v : D.vars) {
-      std::string nm = path_[v.scope] + "." + std::regex_replace(D.strs[v.name], RG, "");
-      if (v.signal != wcz::NONE32 && v.type == 0) var.emplace(nm, V{v.signal, (long long)v.msb, (long long)v.lsb});
+      std::string nm = path_[v.scope] + "." + drop_range(D.strs[v.name]);
+      // a stored var is an operand when its declared type is a bit vector (format spec: 0 logic, 1 bit, 2 integer, 3 enum,
+      // 4 packed struct/union; read as the same planes whatever the type). 5 real, 6 string, 7 event and 8 other are not read
+      // (refused by name where a computed name needs one). Before the converter kept declared types every var was written as
+      // type 0, so this is the set the computed side read then.
+      if (v.signal != wcz::NONE32 && v.type <= 4) var.emplace(nm, V{v.signal, (long long)v.msb, (long long)v.lsb});
       if (v.signal == wcz::NONE32) { absent.emplace(nm, std::make_pair((long long)v.msb, (long long)v.lsb)); absentType.emplace(nm, (uint32_t)v.type); }
     }
   }

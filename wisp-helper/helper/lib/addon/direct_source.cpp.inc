@@ -75,6 +75,9 @@ static inline const sigread::Record *recsOf(uint32_t i) { return g_recs.data() +
 static inline uint32_t nrec(uint32_t i) { return (uint32_t)(g_ro[i + 1] - g_ro[i]); }
 static inline uint32_t blkStart(uint32_t i, uint32_t b) { return g_bk[g_bo[i] + b]; }
 static uint64_t g_records = 0;
+// the open's stored signals: counted at the open (a computed request under the named open plans its inputs into the same
+// File, which appends to vars(); the served ids and the flat record tables keep the open's own)
+static uint32_t g_nBitsOpen = 0;
 
 // Whole-file check before any value (the converter refuses the whole file when any stored record fails to decode, so
 // no value of such a file may be served): started at open, in the background; hierarchy requests do not wait for it,
@@ -98,25 +101,37 @@ static unsigned g_vthreads = 0;
 // scan at open, and values wait for the whole-file check. Any other value of WISP_DIRECT_OPEN than lazy, full or scan
 // refuses the open.
 static bool g_lazy = true;
-// WISP_VERIFY_START (lazy open only): when the background check starts. open (default): at open. idle:<seconds>: once
-// no request has come for that long (the helper's command loop starts it, verifyStart). request (or off): only on a
-// verify request. A verify request checks the whole file in every mode; values are served unverified until it passes.
-static int g_vstart = 0;          // 0 open, 1 idle, 2 request
+static bool g_ownChecks = [] { const char *v = getenv("WISP_TEST_STREAM_CHECK"); return !(v && !strcmp(v, "whole")); }();  // (step-2 measurement switch)
+// WISP_VERIFY_START (lazy open only): when the background check starts. reply (default): once the first value reply of
+// the open is out (the helper's command loop starts it, verifyStart), so the check does not compete with that request.
+// open: at open. idle:<seconds>: once no request has come for that long. request (or off): only on a verify request. A
+// verify request checks the whole file in every mode; values are served unverified until it passes.
+static int g_vstart = 3;          // 0 open, 1 idle, 2 request, 3 reply
 static double g_vidleMs = -1;     // idle: the wait in ms
 static bool verifyStartSetting(std::string &err) {
-  g_vstart = 0; g_vidleMs = -1;
-  const char *m = getenv("WISP_VERIFY_START"); if (!m || !*m || !strcmp(m, "open")) return true;
+  g_vstart = 3; g_vidleMs = -1;
+  const char *m = getenv("WISP_VERIFY_START"); if (!m || !*m || !strcmp(m, "reply")) return true;
+  if (!strcmp(m, "open")) { g_vstart = 0; return true; }
   if (!strcmp(m, "request") || !strcmp(m, "off")) { g_vstart = 2; return true; }
   if (!strncmp(m, "idle:", 5)) {
     char *e = nullptr; const double v = strtod(m + 5, &e);
     if (m[5] && e && !*e && v >= 0 && v <= 86400) { g_vstart = 1; g_vidleMs = v * 1000.0; return true; }
   }
-  err = std::string("WISP_VERIFY_START must be open, idle:<seconds> (0 to 86400) or request (or off), not ") + m; return false;
+  err = std::string("WISP_VERIFY_START must be open, idle:<seconds> (0 to 86400), reply or request (or off), not ") + m; return false;
 }
 static std::chrono::steady_clock::time_point g_vopen;  // the lazy open's start (time to refusal)
 static double g_vrefMs = -1;                            // ms from open to the background refusal (-1: none)
 extern "C" { typedef void (*wisp_refuse_fn)(const char *why, double msAfterOpen); }
 static wisp_refuse_fn g_onRefuse = nullptr;           // set by the helper's main: writes the withdrawal line
+// lazy: a window read applies only the read records' own stream-header rule; the stream's other rules (every record's
+// header, late start) run in the background check. When that check refuses a stream whose rows were already served,
+// the helper's main writes one withdrawal line for that signal (g_onSigRefuse); later requests of it get the refusal.
+extern "C" { typedef void (*wisp_sigrefuse_fn)(int64_t signalId, const char *why); }
+static wisp_sigrefuse_fn g_onSigRefuse = nullptr;
+static std::unique_ptr<std::atomic<uint8_t>[]> g_served;  // per bit signal: rows were served (lazy)
+// helper tests only: WISP_TEST_STREAM_REFUSE_ID=<signalId> makes the background check refuse that bit signal's stream (as a
+// refusing header in a record no window read); WISP_TEST_SIGREFUSE_SILENT=1 leaves out the withdrawal line (a planted red)
+static uint64_t testStreamRefuse() { const char *v = getenv("WISP_TEST_STREAM_REFUSE_ID"); return v && *v ? strtoull(v, nullptr, 10) : 0; }
 static std::unordered_map<uint32_t, std::string> g_sbad;  // bit signal -> why the converter would refuse it (lazy mode; absent = none found yet)
 static std::mutex g_sbm;
 // the WCZ same-timestamp row limit; WISP_TEST_MAX_ROWS lowers it for the helper's own tests only (a real file over the
@@ -139,13 +154,17 @@ static unsigned workThreads() {
 }
 static double cpuMs() { timespec t; clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &t); return t.tv_sec * 1e3 + t.tv_nsec / 1e6; }
 // computed signals (window_compute.cpp.inc)
-static bool g_cOn = false;                 // the open's statement: outsideWrites none
+static bool g_cOn = false;                 // the open's statement: outsideWrites none or effective
+static bool g_cEff = false;                // outsideWrites effective (the effective rule)
+static bool g_named = false;               // this open is a named open (WISP_DIRECT_OPEN=named served it; window_compute.cpp.inc)
+static std::set<std::string> g_namedAsk;      // named open: the asked names (as given), the only computed candidates of the open
+static bool g_cRoutes = true;              // the three routes (no-index recipe, third table, tail tuple table), as the converter's default; open "computedRoutes": false turns them off
 static std::string g_path;                 // the open file
 static std::vector<uint32_t> g_cDecl;      // computed k -> g_decl.refused index
-static std::vector<std::string> g_cName;   // computed k -> name as derive_side lists it (strip_name)
+static std::vector<std::string> g_cName;   // computed k -> name as derive_side lists it (strip_name); made on first use (computedName)
 static void computedClose(); static void computedNames(); static uint32_t nComputed(); static uint64_t computedNRows(uint32_t k); static uint64_t computedT0(uint32_t k);
 static void stopVerify() { g_vstop = true; if (g_vthr.joinable()) g_vthr.join(); g_vstop = false; }
-static void close() { stopVerify(); computedClose(); g_file.reset(); g_decl = sigread::wczform::Declarations(); g_namesOwn = sigread::Names(); g_N = nullptr; g_dict = wcz::Dict(); g_on = false; g_norm.reset(); g_sbad.clear(); std::vector<sigread::Record>().swap(g_recs); std::vector<uint64_t>().swap(g_ro); std::vector<uint64_t>().swap(g_bo); std::vector<uint32_t>().swap(g_bk); g_records = 0; }
+static void close() { g_namedAsk.clear(); stopVerify(); computedClose(); g_served.reset(); g_file.reset(); g_decl = sigread::wczform::Declarations(); g_namesOwn = sigread::Names(); g_N = nullptr; g_dict = wcz::Dict(); g_on = false; g_norm.reset(); g_sbad.clear(); std::vector<sigread::Record>().swap(g_recs); std::vector<uint64_t>().swap(g_ro); std::vector<uint64_t>().swap(g_bo); std::vector<uint32_t>().swap(g_bk); g_records = 0; g_nBitsOpen = 0; }
 
 // The dictionary the converter writes for this file (scopes, stored vars with their aliases, refused declarations, then
 // real / string signals), from the shared declaration rules (sigread_wcz.h).
@@ -240,19 +259,71 @@ static bool portLinks() { return g_lo.port_links; }
 static bool fullScope() { return g_lo.port_links && g_lo.full_scope; }
 static bool forceLog() { return g_lo.port_links && !g_lo.force_log.empty(); }
 
+// (cost measurement only) value ids a named plan is anchored with: WISP_NAMED_ANCHOR_IDS (comma-separated
+// ids; none by default: a named open whose asked names hold no stream succeeds with an empty plan)
+static std::vector<uint64_t> namedAnchor() {
+  std::vector<uint64_t> a; const char *e = getenv("WISP_NAMED_ANCHOR_IDS");
+  if (e && *e) { std::string x(e); size_t i = 0; while (i < x.size()) { size_t j = x.find(',', i); if (j == std::string::npos) j = x.size(); if (j > i) a.push_back(strtoull(x.substr(i, j - i).c_str(), nullptr, 10)); i = j + 1; } }
+  return a; }
 static void startVerify();
-static bool open(const std::string &file, std::string &err, bool outsideNone = false) {
+static bool open(const std::string &file, std::string &err, int outsideNone = 0, bool routes = true) {
   close();
-  g_cOn = outsideNone; g_path = file;
+  g_cOn = outsideNone != 0; g_cEff = outsideNone == 2; g_cRoutes = routes; g_path = file;
   size_t cache = 256u << 20;
   if (const char *mb = getenv("WCB_BLOCK_LRU_MB")) cache = (size_t)std::max(1.0, atof(mb)) << 20;
   sigread::LinkOptions lo;  // the converter's port-link default (the wrapper's PORT_LINKS_DEFAULT=1) and its off switches, same values
   if (!linkOptions(lo, err)) { err = FILE_REFUSED + err; return false; }
+  // the effective rule's own-stream list from this open's plan, when its link settings are those of the list's pass
+  // (port links on, full scope): the first computed request then needs no planner pass of its own for it
+  lo.own_streams = outsideNone == 2 && lo.port_links && lo.full_scope && !getenv("WISP_TEST_OWN_STREAMS_PASS");   // (test only: the separate pass)
   g_lo = lo;
   { const char *m = getenv("WISP_DIRECT_OPEN");
-    if (m && *m && strcmp(m, "lazy") && strcmp(m, "full") && strcmp(m, "scan")) { err = FILE_REFUSED + std::string("WISP_DIRECT_OPEN must be lazy, full or scan, not ") + m; return false; }
+    if (m && *m && strcmp(m, "lazy") && strcmp(m, "full") && strcmp(m, "scan") && strcmp(m, "named")) { err = FILE_REFUSED + std::string("WISP_DIRECT_OPEN must be lazy, full, scan or named, not ") + m; return false; }
     g_lazy = !(m && (!strcmp(m, "full") || !strcmp(m, "scan"))); g_vopen = std::chrono::steady_clock::now(); g_vrefMs = -1; }
   if (!verifyStartSetting(err)) { err = FILE_REFUSED + err; return false; }
+  // WISP_DIRECT_OPEN=named plans only the names in WISP_DIRECT_NAMES (comma-separated full names) and
+  // in the file WISP_DIRECT_NAMES_FILE (one full name per line, empty lines skipped; no length limit, and a name may hold a
+  // comma); if any of them is not served by the named open, or the file cannot be read, each is named on stderr and the
+  // file is opened lazily as usual.
+  if (const char *m = getenv("WISP_DIRECT_OPEN"); m && !strcmp(m, "named")) {
+    std::vector<std::string> nm; { std::string all = getenv("WISP_DIRECT_NAMES") ? getenv("WISP_DIRECT_NAMES") : ""; size_t a = 0;
+      while (a <= all.size()) { size_t b = all.find(',', a); if (b == std::string::npos) b = all.size(); if (b > a) nm.push_back(all.substr(a, b - a)); a = b + 1; } }
+    bool nfOk = true;
+    if (const char *nf = getenv("WISP_DIRECT_NAMES_FILE"); nf && *nf) {
+      if (FILE *fp = fopen(nf, "rb")) { std::string line; int c;
+        while (true) { c = fgetc(fp); if (c == EOF || c == '\n') { if (!line.empty() && line.back() == '\r') line.pop_back(); if (!line.empty()) nm.push_back(line); line.clear(); if (c == EOF) break; } else line += char(c); }
+        if (ferror(fp)) nfOk = false; fclose(fp); }
+      else nfOk = false;
+      if (!nfOk) fprintf(stderr, "named open: cannot read WISP_DIRECT_NAMES_FILE %s; lazy open\n", nf); }
+    if (!nfOk) nm.clear();
+    std::vector<std::pair<std::string, std::string>> fb;
+    // with computed names on, the open also plans carrier streams: a computed request plans its inputs into this open
+    // (plan_more) as its links-on view, so no second File with links on is opened
+    if (outsideNone != 0 && !getenv("WISP_TEST_NAMED_OWN_B")) { lo.carrier_streams = true; g_lo.carrier_streams = true; }
+    if (!nm.empty()) g_file = sigread::File::open_named(file, nm, err, fb, cache, (int)workThreads(), lo);
+    // (cost measurement only: with WISP_NAMED_ANCHOR_IDS set, a refused "no plannable stream" open is planned again with
+    // those ids asked as well)
+    if (!g_file && !nm.empty() && g_cOn && err.find("no plannable stream") != std::string::npos && !namedAnchor().empty()) {
+      const std::vector<uint64_t> anchor = namedAnchor();
+      err.clear(); fb.clear(); g_file = sigread::File::open_named(file, nm, err, fb, cache, (int)workThreads(), lo, anchor); }
+    // with computed names on (outsideWrites none / effective), an asked port copy with no stream of its own, or (effective)
+    // a stream that starts after the dump start, is a computed name of this open (window_compute.cpp.inc): not a fallback
+    if (g_file && g_cOn && !getenv("WISP_TEST_NAMED_NO_COMPUTED")) {
+      const std::string P = "refused in the named open: ", NX = P + "extended ID has no qualified value index",
+                        LT = P + "stored history starts after the dump start (earlier values via an undecoded port link)";
+      std::vector<std::pair<std::string, std::string>> keep;
+      for (auto &x : fb) if (x.second.compare(0, NX.size(), NX) != 0 && !(g_cEff && x.second == LT)) keep.push_back(x);
+      fb.swap(keep); }
+    if (g_file) g_namedAsk.insert(nm.begin(), nm.end());
+    if (nm.empty() || !g_file || !fb.empty()) {
+      if (nm.empty() && nfOk) fprintf(stderr, "named open: WISP_DIRECT_NAMES and WISP_DIRECT_NAMES_FILE give no name; lazy open\n");
+      else if (!g_file && !nm.empty()) fprintf(stderr, "named open refused (%s); lazy open\n", err.c_str());
+      for (auto &x : fb) fprintf(stderr, "named open: %s: %s; lazy open\n", x.first.c_str(), x.second.c_str());
+      err.clear(); g_file.reset();
+    }
+  }
+  g_named = g_file != nullptr; if (!g_named) g_namedAsk.clear();
+  if (!g_file)
   g_file = g_lazy ? sigread::File::open_lazy(file, err, cache, (int)workThreads(), lo, /*compact=*/true)
                   : sigread::File::open(file, err, cache, (int)workThreads(), /*converter_refusals=*/true, lo);
   if (g_file) { g_N = g_file->names_mut(); if (!g_N) { if (sigread::wczform::names_from(*g_file, g_namesOwn, err)) g_N = &g_namesOwn; else g_file.reset(); } }
@@ -261,6 +332,7 @@ static bool open(const std::string &file, std::string &err, bool outsideNone = f
   const auto &V = g_file->vars();
   for (const auto &v : V)  // the converter's limit on a stored signal's width (it refuses the whole file)
     if (v.bits > wcz::MAX_BITS) { err = FILE_REFUSED + "invalid variable (" + std::to_string(v.bits) + " bits > " + std::to_string(wcz::MAX_BITS) + ")"; g_file.reset(); return false; }
+  g_nBitsOpen = (uint32_t)V.size();
   g_ro.assign(1, 0); g_bo.assign(1, 0); g_ro.reserve(V.size() + 1); g_bo.reserve(V.size() + 1);
   for (size_t i = 0; i < V.size(); i++) {
     const uint64_t r0 = g_recs.size(); g_file->records_into(V[i].id, g_recs);
@@ -273,6 +345,8 @@ static bool open(const std::string &file, std::string &err, bool outsideNone = f
   const size_t n = V.size() + g_decl.typed.size();
   g_norm.reset(new std::atomic<uint64_t>[n ? n : 1]);
   for (size_t i = 0; i < n; i++) g_norm[i] = UINT64_MAX;
+  g_served.reset(new std::atomic<uint8_t>[n ? n : 1]);
+  for (size_t i = 0; i < n; i++) g_served[i] = 0;
   g_on = true;
   if (g_lazy && g_vstart != 0) { std::lock_guard<std::mutex> l(g_vm); g_vstate = 4; g_verr.clear(); g_vdone = 0; g_vms = 0; g_vcpu = 0; g_vthreads = workThreads(); }
   else startVerify();  // (lazy too: in the background, values do not wait for it)
@@ -280,9 +354,9 @@ static bool open(const std::string &file, std::string &err, bool outsideNone = f
   return true;
 }
 
-static uint32_t nBits() { return g_file ? (uint32_t)g_file->vars().size() : 0; }
-static uint32_t nStoredTyped() { return g_file ? (uint32_t)(g_file->vars().size() + g_decl.typed.size()) : 0; }
-static uint32_t nSignals() { return g_file ? nStoredTyped() + (uint32_t)g_cName.size() : 0; }
+static uint32_t nBits() { return g_file ? g_nBitsOpen : 0; }
+static uint32_t nStoredTyped() { return g_file ? (uint32_t)(g_nBitsOpen + g_decl.typed.size()) : 0; }
+static uint32_t nSignals() { return g_file ? nStoredTyped() + (uint32_t)g_cDecl.size() : 0; }
 static const sigread::Typed *typedOf(uint32_t i) { return i >= nBits() && i < nStoredTyped() ? &g_file->typed()[g_decl.typed[i - nBits()].k] : nullptr; }
 static uint32_t recEnd(uint32_t i, uint32_t b) { return b + 1 < g_bo[i + 1] - g_bo[i] ? blkStart(i, b + 1) : nrec(i); }
 // a typed signal is one block (its rows are in memory)
@@ -301,12 +375,13 @@ static uint64_t tBegin() { return g_file->tBegin(); }
 static uint64_t tEnd() { return g_file->tEnd(); }
 static uint64_t records() { return g_records; }
 
-// all raw rows of records [r0, r1) of bit signal i with t <= upto, in order
-template <class Fn> static bool rows(uint32_t i, uint32_t r0, uint32_t r1, uint64_t upto, Fn &&fn, std::string &err) {
+// all raw rows of records [r0, r1) of bit signal i with t <= upto, in order. own (lazy reads): each record with its own
+// stream-header rule only (sigread record_planes_own); the stream's other rules are the background check's
+template <class Fn> static bool rows(uint32_t i, uint32_t r0, uint32_t r1, uint64_t upto, Fn &&fn, std::string &err, bool own = false) {
   const uint64_t id = g_file->vars()[i].id;
   for (uint32_t k = r0; k < r1; k++) {
     if (k > r0 && recsOf(i)[k].exact && recsOf(i)[k].begin > upto) break;
-    if (!g_file->record_planes(id, k, upto, fn, err)) return false;
+    if (!(own ? g_file->record_planes_own(id, k, upto, fn, err) : g_file->record_planes(id, k, upto, fn, err))) return false;
   }
   return true;
 }
@@ -367,8 +442,13 @@ static void verifyAll() {
       if (g_lazy) {  // the converter's order: a stream its per-stream rules refuse is left out (an error on that signal only);
         // every other stream must decode, or the converter refuses the whole file (as the scan open's re-plan + check)
         std::string why, e2;
-        if (!g_file->stream_refusal(g_file->vars()[i].id, why, e2)) e = e2;
-        else if (!why.empty()) { setBad(i, "the converter refuses this signal: refused: " + why); g_vdone++; continue; }
+        const bool sok = g_file->stream_refusal(g_file->vars()[i].id, why, e2);
+        if (sok && why.empty() && i + 1 == testStreamRefuse()) why = "planted test refusal (WISP_TEST_STREAM_REFUSE_ID)";
+        if (!sok) e = e2;
+        else if (!why.empty()) {
+          const std::string w = "the converter refuses this signal: refused: " + why; setBad(i, w);
+          if (g_served && g_served[i] && g_onSigRefuse && !getenv("WISP_TEST_SIGREFUSE_SILENT")) g_onSigRefuse((int64_t)i + 1, w.c_str());  // (rows of it were served: withdrawn)
+          g_vdone++; continue; }
         else if (checkSignal(i, kept, e)) { g_norm[i] = kept; g_vdone++; continue; }
       } else if (checkSignal(i, kept, e)) { g_norm[i] = kept; g_vdone++; continue; }
       bool expected = false;
@@ -404,8 +484,12 @@ struct VerifyState { int state; double ms; uint64_t done; double cpuMs; unsigned
 static bool verifyStart() { { std::lock_guard<std::mutex> l(g_vm); if (g_vstate != 4) return false; } startVerify(); return true; }
 // the idle wait before a deferred check starts (ms; -1: none pending)
 static double verifyIdleMs() { std::lock_guard<std::mutex> l(g_vm); return g_vstate == 4 && g_vstart == 1 ? g_vidleMs : -1; }
-static const char *verifyStartName() { return !g_lazy || g_vstart == 0 ? "open" : g_vstart == 1 ? "idle" : "request"; }
+static const char *verifyStartName() { return !g_lazy || g_vstart == 0 ? "open" : g_vstart == 1 ? "idle" : g_vstart == 3 ? "reply" : "request"; }
+// reply (the default): the check waits for the first value reply of the open
+static bool verifyAfterReply() { std::lock_guard<std::mutex> l(g_vm); return g_vstate == 4 && g_vstart == 3; }
 static VerifyState verifyState() { std::lock_guard<std::mutex> l(g_vm); return {g_vstate, g_vms, g_vdone.load(), g_vcpu, g_vthreads}; }
+// a running whole-file check ends before the open's File is planned further (plan_more needs the File's readers quiet)
+static void verifyQuiesce() { std::unique_lock<std::mutex> l(g_vm); g_vcv.wait(l, [] { return g_vstate != 0; }); }
 static bool waitVerified(std::string &err) {
   std::unique_lock<std::mutex> l(g_vm);
   if (g_lazy) { if (g_vstate == 2) { err = g_verr; return false; } return true; }  // lazy: values do not wait; after a refusal none is served
@@ -468,6 +552,9 @@ static bool normCount(uint32_t i, uint64_t &out, std::string &err) {
   return true;
 }
 
+// a whole read's normalized count (lazy: a read that went through every record with the converter's checks)
+static void noteCount(uint32_t i, uint64_t n) { if (i < nBits() && g_norm[i] == UINT64_MAX) g_norm[i] = n; }
+
 #include "window_compute.cpp.inc"
 
 static bool sig(uint32_t i, SrcSig &g, std::string &err) {
@@ -488,8 +575,12 @@ static bool sig(uint32_t i, SrcSig &g, std::string &err) {
   }
   const auto &v = g_file->vars()[i];
   g.kind = kBits; g.bits = v.bits; g.vlen = wcz::SigSpec::vlenFor(wcz::VT_BITS, v.bits, true); g.fourState = true;
-  if (!normCount(i, g.nNorm, err)) return false;
   const uint32_t nr = nrec(i); const sigread::Record *R = recsOf(i);
+  if (g_lazy && !t_srcExact && g_norm[i] == UINT64_MAX) {
+    // lazy, a read: the count is not decoded on first use (a whole read, the count command or the background check
+    // finds it); planning uses the stored rows
+    g.nNorm = kNormUnknown; g.rawRows = 0; for (uint32_t k = 0; k < nr; k++) g.rawRows += R[k].count;
+  } else if (!normCount(i, g.nNorm, err)) return false;
   g.tLast = nr && R[nr - 1].exact ? R[nr - 1].end : UINT64_MAX;
   return true;
 }
@@ -539,12 +630,13 @@ static bool read(uint32_t i, uint32_t b, uint64_t from, uint64_t upto, SrcRows &
     out.t.push_back(t);
     out.v.insert(out.v.end(), planes, planes + vlen);
     out.off.push_back(out.v.size());
-  }, e);
+  }, e, g_lazy && g_ownChecks);
   if (!ok) {
     out.clear();
     if (g_lazy) { const std::string why = "the converter refuses this signal: " + e + " (stored signal " + g_file->var_full(i) + ")"; setBad(i, why); err = why; return false; }
     err = "block " + std::to_string(b) + ": " + e; return false;
   }
+  if (g_lazy) g_served[i] = 1;
   return true;
 }
 }  // namespace dsrc
@@ -553,7 +645,7 @@ namespace dsrc {  // (no direct read in this build)
 static wcz::Dict g_dict;
 static void close() {}
 static bool isPlanFile(const uint8_t *, size_t) { return false; }
-static bool open(const std::string &, std::string &err, bool = false) { err = "reading FSDB files directly is not built in"; return false; }
+static bool open(const std::string &, std::string &err, int = 0, bool = true) { err = "reading FSDB files directly is not built in"; return false; }
 static uint32_t nSignals() { return 0; }
 static uint32_t nblk(uint32_t) { return 0; }
 static uint64_t blockT0(uint32_t, uint32_t) { return UINT64_MAX; }
@@ -568,16 +660,20 @@ static bool portLinks() { return false; }
 static bool fullScope() { return false; }
 static bool forceLog() { return false; }
 static bool waitVerified(std::string &) { return true; }
+static void verifyQuiesce() {}
 static std::string verifyNow() { return ""; }
 static bool verifyStart() { return false; }
 static double verifyIdleMs() { return -1; }
 static const char *verifyStartName() { return "open"; }
+static bool verifyAfterReply() { return false; }
 static std::atomic<uint64_t> g_vpageDrops{0}, g_giveBacks{0};
 static bool lazyMode() { return false; }
 static int checkNow() { return 1; }
 static double refusedAfterMs() { return -1; }
 extern "C" { typedef void (*wisp_refuse_fn)(const char *why, double msAfterOpen); }
 static wisp_refuse_fn g_onRefuse = nullptr;
+extern "C" { typedef void (*wisp_sigrefuse_fn)(int64_t signalId, const char *why); }
+static wisp_sigrefuse_fn g_onSigRefuse = nullptr;
 static bool sig(uint32_t, SrcSig &, std::string &err) { err = "unknown signal"; return false; }
 static bool read(uint32_t, uint32_t, uint64_t, uint64_t, SrcRows &out, std::string &err) { out.clear(); err = "no such block"; return false; }
 }  // namespace dsrc

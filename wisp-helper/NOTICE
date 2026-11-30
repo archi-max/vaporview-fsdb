@@ -8,7 +8,7 @@ which is kept with its original headers under its own terms. No vendor software,
 linked or loaded: FSDB files are decoded by the code in convert/fsdb/.
 
 wisp-helper is part of this repository. This directory is the exact source of the wisp-helper binaries in the
-VaporView FSDB 0.1.2 VSIX files (build id f1a9285420440388). It holds
+VaporView FSDB 0.1.3 VSIX files (build id 8fe8e487597dfc13). It holds
 the files the helper build compiles, plus its build scripts (Makefile, helper/build.sh), documents and checks.
 
 Files with no SPDX line (licence texts, documents, word lists) are covered by this notice, MIT:

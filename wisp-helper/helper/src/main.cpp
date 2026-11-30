@@ -70,7 +70,7 @@ struct Fns {
   Napi::Function openFile, unload, readMetadata, readScopes, getScopeChildren, readVars, readVarsCols, sourceInfo, sourceCount,
       cacheWindowCold, cacheWindow, cacheLoad, coldValueAt, coldValueNear, cacheValueAt, cacheLastChange, searchScan, cacheEdge,
       cacheFree, cacheStats, lodWindow, cacheSetBounds, cacheSetLimit, cacheSearch, checkFile, verifyFile, checkNow, sourceRelease,
-      cacheDerive, knownSignals, findNames, computedPrepare, computedDone, verifyStart;
+      cacheDerive, knownSignals, findNames, computedPrepare, computedDone, computedRelease, verifyStart, assertionRecords;
 };
 static Fns F;
 static void bind() {
@@ -88,8 +88,8 @@ static void bind() {
   F.cacheFree = g("cacheFree"); F.cacheStats = g("cacheStats"); F.lodWindow = g("lodWindow");
   F.cacheSetBounds = g("cacheSetBounds"); F.cacheSetLimit = g("cacheSetLimit"); F.cacheSearch = g("cacheSearch");
   F.checkFile = g("checkFile"); F.verifyFile = g("verifyFile"); F.checkNow = g("checkNow"); F.sourceRelease = g("sourceRelease");
-  F.cacheDerive = g("cacheDerive"); F.knownSignals = g("knownSignals"); F.findNames = g("findNames"); F.computedPrepare = g("computedPrepare"); F.computedDone = g("computedDone");
-  F.verifyStart = g("verifyStart");
+  F.cacheDerive = g("cacheDerive"); F.knownSignals = g("knownSignals"); F.findNames = g("findNames"); F.computedPrepare = g("computedPrepare"); F.computedDone = g("computedDone"); F.computedRelease = g("computedRelease");
+  F.verifyStart = g("verifyStart"); F.assertionRecords = g("assertionRecords");
 }
 // One call; a thrown error (the thread's pending exception) comes back in err, the value is then undefined.
 static Value call(const Napi::Function &f, const std::vector<Value> &a, std::string *err = nullptr) {
@@ -117,7 +117,7 @@ struct Settings {
   double textBudget = 16.0 * 1048576;
   double coldRange = 0.25;
   bool lodEnv = true;
-  double cacheBytes = 1024e6;  // CACHE_BYTES (the memory bounds)
+  double cacheBytes = 2048e6;  // CACHE_BYTES (the memory bounds)
   bool cacheGiven = false;     // --cache-mb or WISP_CACHE_MB
   unsigned threads = 1;
 };
@@ -153,6 +153,7 @@ struct Reply {
   std::string bin;      // binary payload
   bool noMs = false;    // (cancel)
   int verified = -1;    // (lazy FSDB open) 1/0 = the whole-file check had / had not passed when the answer was built
+  size_t sigFrom = SIZE_MAX;  // (lazy, unverified) the signal withdrawal lines written before the request started
   std::string raw;      // a whole reply line written as is
   std::string damaged;  // (WCZ) set once a META page has failed its check in this session: the values are unchanged, the file is damaged
 };
@@ -166,8 +167,10 @@ static Reply res(std::string json) { Reply r; r.result = std::move(json); return
 // answers sent with verified:false since the open; no value answer is sent after it (g_wd: count and line in one order).
 static std::mutex g_wdMu;
 static uint64_t g_wdCount = 0; static bool g_wdSent = false; static std::string g_wdWhy;
-static void wdReset() { std::lock_guard<std::mutex> l(g_wdMu); g_wdCount = 0; g_wdSent = false; g_wdWhy.clear(); }
-extern "C" { typedef void (*wisp_refuse_fn)(const char *, double); void wisp_set_refuse_hook(wisp_refuse_fn f); const char *wisp_meta_damage(); }
+static std::vector<std::string> g_sigLines; static std::vector<int64_t> g_sigDrain;
+static void wdReset() { std::lock_guard<std::mutex> l(g_wdMu); g_wdCount = 0; g_wdSent = false; g_wdWhy.clear(); g_sigLines.clear(); g_sigDrain.clear(); }
+extern "C" { typedef void (*wisp_refuse_fn)(const char *, double); void wisp_set_refuse_hook(wisp_refuse_fn f); const char *wisp_meta_damage();
+  typedef void (*wisp_sigrefuse_fn)(int64_t, const char *); void wisp_set_sigrefuse_hook(wisp_sigrefuse_fn f); }
 static void onRefuse(const char *why, double msAfterOpen) {
   std::lock_guard<std::mutex> l(g_wdMu);
   if (g_wdSent) return;
@@ -176,13 +179,28 @@ static void onRefuse(const char *why, double msAfterOpen) {
   js::jnum(o, (double)g_wdCount); o += ",\"msAfterOpen\":"; js::jnum(o, js::toFixed(msAfterOpen, 3)); o += '}';
   emitLine(o);
 }
+// One signal: the background check refused a stream after rows of it were served (a window read checks only the records it
+// reads). One line {"event":"signalRefused","signalId":S,"error":...,"code":"signalRefused"} withdraws S's rows in every
+// answer sent before it; later requests of S get the refusal. An unverified answer built while such a line was written
+// is followed by that line again (so the line always comes after the answers it withdraws).
+// g_sigLines (g_wdMu): every signal withdrawal line, in order; g_sigDrain (g_wdMu): signals whose answers the command thread still holds
+static void onSigRefuse(int64_t sid, const char *why) {
+  std::lock_guard<std::mutex> l(g_wdMu);
+  if (g_wdSent) return;  // (the file is refused: every unverified answer is withdrawn already)
+  std::string o = "{\"event\":\"signalRefused\",\"signalId\":"; js::jnum(o, (double)sid); o += ",\"error\":"; js::jstr(o, why); o += ",\"code\":\"signalRefused\"}";
+  g_sigLines.push_back(o); g_sigDrain.push_back(sid);
+  emitLine(o);
+}
+static size_t sigLinesNow() { std::lock_guard<std::mutex> l(g_wdMu); return g_sigLines.size(); }
 static void emitReply(const Value &id, const Reply &r0, double ms);
 static void emitReplyOne(const Value &id, const Reply &r, double ms);
 static void emitReply(const Value &id, const Reply &r0, double ms) {
   if (r0.ok && r0.verified == 0) {  // an unverified answer: counted and sent before any withdrawal line, or refused after it
     std::lock_guard<std::mutex> l(g_wdMu);
     if (g_wdSent) { Reply e; e.ok = false; e.error = g_wdWhy; e.code = "fileRefused"; emitReplyOne(id, e, ms); return; }
-    g_wdCount++; emitReplyOne(id, r0, ms); return;
+    g_wdCount++; emitReplyOne(id, r0, ms);
+    for (size_t k = r0.sigFrom; k < g_sigLines.size(); k++) emitLine(g_sigLines[k]);  // (written while it was built)
+    return;
   }
   emitReplyOne(id, r0, ms);
 }
@@ -260,7 +278,8 @@ struct FileState {
   bool open = false;
   Ident ident;
   double want = 0;
-  std::string outsideWrites;  // the open statement ("none" or "")
+  std::string outsideWrites;  // the open statement ("none", "effective" (also when not given) or "unknown")
+  bool computedRoutes = true;  // the open's "computedRoutes" (false: the three routes off for computed names)
   int64_t computedFirst = 0, computedN = 0;  // computed signal ids [computedFirst, computedFirst + computedN)
   std::string resultHead;  // the open result up to (not including) "index"
   bool lod = false, gaps = false;
@@ -277,7 +296,7 @@ struct FileState {
   // sticky errors found by the request in flight: kept only when it completes (a cancelled request remembers nothing)
   std::vector<std::pair<int64_t, std::string>> pendSticky;
   // each row's first sourceCount answer of the open: what count reports (the INDEX's count; later block read
-  // failures don't change it)
+  // failures don't change it). A direct FSDB answer without a count (`rows`) is asked again
   std::unordered_map<int64_t, Value> firstCount;
   // capture gaps: unseen changes at [f + 1, E); `json` = the library's entry, as listed
   struct Gap { double f = 0, u = 0; bool toEnd = false; double E = 0; std::string json; };
@@ -608,12 +627,23 @@ static double envMB(const char *n, double dflt) {
 }
 static double g_libHard = 0;  // the process hard bound last given to the library (0 = none); stats shows it
 static void libBounds(double cap, double hard) { g_libHard = hard; lib::call(lib::F.cacheSetBounds, {N(cap), N(hard)}); }
+// The machine's memory (physical pages x page size), for the default bound; WISP_TEST_PHYS_MB stands in for it in the
+// helper's tests. 0 when unknown.
+static double physBytes() {
+  if (const char *t = getenv("WISP_TEST_PHYS_MB")) { char *end = nullptr; const double x = strtod(t, &end); if (*t && end && !*end && x == x && x > 0) return x * 1e6; }
+  const long pg = sysconf(_SC_PHYS_PAGES), ps = sysconf(_SC_PAGESIZE);
+  return pg > 0 && ps > 0 ? (double)pg * (double)ps : 0;
+}
+static double g_physBytes = 0;
 static void setBounds(double W) {
   Bounds b;
   b.cap = std::floor(g_set.cacheBytes / W);
   if (!g_set.cacheGiven) b.cap = std::max(b.cap, 256e6);
   b.held = std::min(b.cap, envMB("WCB_STORE_MB", 128e6));
-  b.inner = std::max(1024e6, 2 * b.held + 512e6);
+  // the default follows the machine: a quarter of its memory, at least 1,536 MB (and twice the rows-held limit + 512 MB);
+  // WISP_WORKER_RSS_MB wins
+  g_physBytes = physBytes();
+  b.inner = std::max({1536e6, 2 * b.held + 512e6, std::floor(g_physBytes / 4 / 1e6) * 1e6});
   b.inner = envMB("WISP_WORKER_RSS_MB", b.inner);
   b.hard = 2 * b.inner;
   g_bounds = b;
@@ -658,13 +688,14 @@ static bool g_floorAfterCheck = false;
 static void floorAtOpen() {
   applyFloor();
   const Value cn = lib::call(lib::F.checkNow, {});
-  g_floorAfterCheck = js::truthy(js::get(cn, "lazy")) && js::Number(js::get(cn, "state")) == 0;
+  // (reply, the default: the check starts after the first value reply; its memory is held off the bound from the open, as at open)
+  g_floorAfterCheck = js::truthy(js::get(cn, "lazy")) && (js::Number(js::get(cn, "state")) == 0 || js::truthy(js::get(cn, "afterReply")));
   if (g_floorAfterCheck) libBounds(g_bounds.cap, 0);
 }
 static bool checkRunning() {
   if (!g_floorAfterCheck) return false;
   const Value cn = lib::call(lib::F.checkNow, {});
-  if (js::Number(js::get(cn, "state")) == 0) return true;
+  if (js::Number(js::get(cn, "state")) == 0 || js::truthy(js::get(cn, "afterReply"))) return true;  // (running, or waiting for the first reply)
   g_floorAfterCheck = false;
   applyFloor();
   libBounds(g_bounds.cap, g_bounds.hard);
@@ -677,7 +708,10 @@ static void holdBoundsForCheck() { g_floorAfterCheck = true; libBounds(g_bounds.
 static double hardNow() { return g_floorAfterCheck ? 0 : g_bounds.hard; }
 // a loading command (window, valueAt, edge, search) is refused while the process is over twice the inner bound;
 // checked after the command's own checks, before anything is loaded. Over the inner bound, least recently used held
-// rows are dropped first (the held rows to half the rows-held limit, then the limit back).
+// rows are dropped first (the held rows to half the rows-held limit, then the limit back); over twice it, the computed
+// names' structures are dropped before the refusal. The bound so limits the memory held between requests; a request's
+// own memory is kept inside the room left under twice the bound (the computed build by its estimate, helper/README.md).
+static uint64_t g_memReleases = 0;   // computed structures dropped under memory pressure (stats memoryBound.computedReleases)
 static bool overMemory(std::string &e) {
   if (!(g_bounds.inner > 0)) return false;
   const bool running = checkRunning();
@@ -687,6 +721,12 @@ static bool overMemory(std::string &e) {
   lib::call(lib::F.cacheSetLimit, {N(g_bounds.held)});
   rss = rssBytes();
   if (!(rss > 2 * g_bounds.inner) || running) return false;
+  // the computed names' structures (built by the first computed request) are dropped before anything is refused, so a
+  // stored request is served; computed names are then built again, or refused by name, inside their own request's room
+  if (!getenv("WISP_TEST_MEM_NO_RELEASE") && js::truthy(lib::call(lib::F.computedRelease, {}))) {   // (test only: the planted red, the helper before hm1)
+    g_memReleases++; rss = rssBytes();
+    if (!(rss > 2 * g_bounds.inner)) return false;
+  }
   e = "worker memory limit (";
   js::jnum(e, std::round(rss / 1e6));
   e += " MB > ";
@@ -762,9 +802,18 @@ static Reply cmdOpen(const Value &req) {
   // "outsideWrites": "none": the statement that the run wrote no design signal from outside the logic (no force, deposit or
   // C-code write); on an FSDB file its computed names then get signals and values per window request
   const Value owv = js::get(req, "outsideWrites");
-  const std::string ow = owv.type() == T::Str ? owv.p->s : std::string();
-  if (!ow.empty() && ow != "none") return err("outsideWrites must be \"none\" (or not given)");
-  if (g_f.open && !js::truthy(js::get(req, "reload")) && sameIdent(id, g_f.ident) && std::ceil(want) == std::ceil(g_f.want) && ow == g_f.outsideWrites) {
+  // "outsideWrites": "effective" (the default, also when not given): no statement about the run; computed names follow the
+  // effective rule (a name with its own stream takes it and names computed from it read it; a stream that starts after the
+  // dump start keeps the derived prefix). "unknown": computed names off (they stay with no values, as stored-only files)
+  const std::string owIn = owv.type() == T::Str ? owv.p->s : std::string();
+  if (!owIn.empty() && owIn != "none" && owIn != "effective" && owIn != "unknown") return err("outsideWrites must be \"none\", \"effective\" or \"unknown\" (or not given)");
+  const std::string ow = owIn.empty() ? std::string("effective") : owIn;
+  // "computedRoutes": false: computed names are found without the three routes the converter uses by default (the no-index
+  // recipe, the third table, the tail tuple table from the block directory); not given or true: with them (FSDB files)
+  const Value crv = js::get(req, "computedRoutes");
+  if (!js::undef(crv) && crv.type() != T::Bool) return err("computedRoutes must be true or false (or not given)");
+  const bool routes = js::undef(crv) || js::truthy(crv);
+  if (g_f.open && !js::truthy(js::get(req, "reload")) && sameIdent(id, g_f.ident) && std::ceil(want) == std::ceil(g_f.want) && ow == g_f.outsideWrites && routes == g_f.computedRoutes) {
     std::string o = g_f.resultHead + "\"index\":" + indexJson(id) + ",\"reused\":true";
     return res(o + "}");
   }
@@ -772,12 +821,13 @@ static Reply cmdOpen(const Value &req) {
   const std::string &wczFile = file;
   setBounds(want);
   std::string e;
-  lib::call(lib::F.openFile, {S(wczFile), S(ow)}, &e);
+  lib::call(lib::F.openFile, {S(wczFile), S(ow == "unknown" ? std::string() : ow), Napi::Boolean::New(Napi::Env(), routes)}, &e);
   // an FSDB file the converter refuses as a whole is refused here too, with the converter's message (code fileRefused)
   if (!e.empty()) { closeFile(); return e.rfind(FILE_REFUSED, 0) == 0 ? err(e, "fileRefused") : err(e); }
   g_f.open = true;
   g_f.ident = id;
   g_f.outsideWrites = ow;
+  g_f.computedRoutes = routes;
   g_f.want = want;
   // metadata
   double scopeCount = 0, varCount = 0, timeEnd = 0, timeStart = 0;
@@ -892,19 +942,26 @@ static bool stickyLarger(int64_t id) {
   return st != g_f.sticky.end() && largerThan(st->second);
 }
 
-struct RowInfo { bool err = false; std::string error; bool text = false; std::string kind; double count = 0, bits = 0; };
+struct RowInfo { bool err = false; std::string error; bool text = false; std::string kind; double count = 0, bits = 0; bool known = true; };  // known false: count = the stored rows (a direct FSDB signal not yet read whole)
 // Each row's sourceCount answer, the first one of the open (a count is the INDEX's, whatever block reads find later).
 // A computed signal's answer is asked each time and never kept: it describes the window prepared for the request in
 // flight (its rows there), or is the refusal outside a window request; keeping either would answer later requests
 // with it.
 static bool isComputed(int64_t id) { return id >= g_f.computedFirst && id < g_f.computedFirst + g_f.computedN; }
-static std::vector<Value> srcCounts(const std::vector<int64_t> &ids) {
+// exact: the count itself (count); otherwise a direct FSDB signal not yet read whole answers its stored rows (`rows`, not
+// kept: asked again until a count is known)
+static std::vector<Value> srcCounts(const std::vector<int64_t> &ids, bool exact = false) {
   std::vector<int64_t> miss, now;
-  for (int64_t id : ids) if (isComputed(id)) now.push_back(id); else if (!isDerived(id) && !g_f.firstCount.count(id)) miss.push_back(id);
+  for (int64_t id : ids) {
+    if (isComputed(id)) { now.push_back(id); continue; }
+    if (isDerived(id)) continue;
+    auto f = g_f.firstCount.find(id);
+    if (f == g_f.firstCount.end() || !js::undef(js::get(f->second, "rows"))) miss.push_back(id);
+  }
   if (!miss.empty()) {
     std::sort(miss.begin(), miss.end());
     miss.erase(std::unique(miss.begin(), miss.end()), miss.end());
-    Value r = lib::call(lib::F.sourceCount, {lib::Ids(miss)});
+    Value r = lib::call(lib::F.sourceCount, {lib::Ids(miss), Napi::Boolean::New(Napi::Env(), exact)});
     for (size_t i = 0; i < miss.size(); i++) g_f.firstCount[miss[i]] = js::at(r, i);
   }
   std::unordered_map<int64_t, Value> cur;
@@ -964,7 +1021,8 @@ static std::vector<RowInfo> rowInfo(const std::vector<int64_t> &ids) {
     if (!js::undef(e)) { ri.err = true; ri.error = js::String(e); continue; }
     const Value k = js::get(x, "kind");
     if (!js::undef(k)) { ri.text = true; ri.kind = js::String(k); }
-    ri.count = js::num(js::get(x, "count"), 0);
+    const Value rows = js::get(x, "rows");
+    if (!js::undef(rows)) { ri.known = false; ri.count = js::num(rows, 0); } else ri.count = js::num(js::get(x, "count"), 0);
     ri.bits = js::num(js::get(x, "bits"), 0);
   }
   return out;
@@ -1069,6 +1127,12 @@ struct AnsCache {
   void clear() { m.clear(); order.clear(); bytes = 0; }
 };
 static AnsCache g_ans;
+// signals withdrawn by the background check (onSigRefuse): their kept answers, held rows and first counts are dropped
+// before the next command (command thread)
+static void sigDrain() {
+  std::vector<int64_t> d; { std::lock_guard<std::mutex> l(g_wdMu); d.swap(g_sigDrain); }
+  for (int64_t id : d) { g_ans.drop(id); lib::call(lib::F.cacheFree, {N((double)id)}); g_f.firstCount.erase(id); }
+}
 static void clearAnswers() { g_ans.clear(); }
 
 // ---- one dense bit row split in time across threads ----
@@ -1228,12 +1292,16 @@ static Reply cmdWindow(const Value &req) {
   const double te = g_f.timeEnd;
   // computed signals (an FSDB open with outsideWrites none): evaluated over [t0, t1] first, inside the memory room left
   // under the refusal line (twice the inner bound); then answered below as stored rows are
-  struct ComputedDone { bool on; ~ComputedDone() { if (on) lib::call(lib::F.computedDone, {}); } } computedDone{g_f.outsideWrites == "none"};
+  struct ComputedDone { bool on; ~ComputedDone() { if (on) lib::call(lib::F.computedDone, {}); } } computedDone{g_f.outsideWrites == "none" || g_f.outsideWrites == "effective"};
   if (computedDone.on) {
     const double room = g_bounds.inner > 0 ? std::max(0.0, 2 * g_bounds.inner - rssBytes()) : -1;
     std::string ce;
+    const double r0 = rssBytes();
     lib::call(lib::F.computedPrepare, {lib::Ids(ids), N(t0), N(t1), N(room), N((double)g_pool->threads())}, &ce);
     if (!ce.empty()) return err(ce);
+    // (test only, helper/tests/direct-inputs.sh: the refusal line moves to halfway between the RSS before and after
+    // this build, so the next loading request finds the process over it with the computed structures built)
+    if (getenv("WISP_TEST_BOUND_AFTER_COMPUTED") && rssBytes() > r0) g_bounds.inner = (r0 + rssBytes()) / 4;
   }
   const bool ranged = t1 > t0 && te > 0 && (t1 - t0) <= te * g_set.coldRange;
 
@@ -1289,7 +1357,7 @@ static Reply cmdWindow(const Value &req) {
         const Value fl = js::get(x, "flags");
         const std::string raw = fl.type() == T::Bytes ? fl.p->s : std::string();
         a.flags = deflCounts ? deflateRaw(raw) : raw;
-        a.total = info[lk[j]].count;
+        a.total = info[lk[j]].known ? info[lk[j]].count : NAN;
         done[lk[j]] = 1;
       }
     }
@@ -1345,7 +1413,7 @@ static Reply cmdWindow(const Value &req) {
     if (!ce.empty()) { a.err = true; a.error = ce; }
     else fromWindow(js::at(r, 0), a, deflCounts, false);
     if (a.err) a.error = plainText(a.error);
-    if (!a.err) a.total = info[k].count;
+    if (!a.err) a.total = info[k].known ? info[k].count : js::num(js::get(js::at(r, 0), "total"), NAN);  // (not known: the whole window's count)
   };
   g_pool->run(tasks.size(), [&](size_t i) {
     if (g_cancelRun.load(std::memory_order_relaxed)) return;
@@ -1371,7 +1439,12 @@ static Reply cmdWindow(const Value &req) {
     for (size_t k : par) {
       if (cuts[k].empty()) continue;
       RowAns &a = ans[k];
-      if (mergeSplit(t0, t1, B, (uint32_t)info[k].bits, cuts[k], subs[k], a, deflCounts, g_bounds.cap)) a.total = info[k].count;
+      if (mergeSplit(t0, t1, B, (uint32_t)info[k].bits, cuts[k], subs[k], a, deflCounts, g_bounds.cap)) {
+        // (count not known: a split window that reaches both ends of the dump asks the count, which reads the row whole once more)
+        if (info[k].known) a.total = info[k].count;
+        else if (t0 <= g_f.timeStart && t1 >= g_f.timeEnd) { const Value x = srcCounts({dist[k]}, true)[0]; a.total = js::num(js::get(x, "count"), NAN); }
+        else a.total = NAN;
+      }
       else redo.push_back(k);
       subs[k].clear();
     }
@@ -1800,7 +1873,7 @@ static Reply cmdCount(const Value &req) {
   // (count loads nothing: a row held whole answers from the store, others from the source's count; no RSS check;
   // a derived row is built in the store if it was dropped)
   for (int64_t id : ids) if (isDerived(id)) { std::string le; if (!ensureDerived(id, le)) return err(le); }
-  const std::vector<Value> r = srcCounts(ids);
+  const std::vector<Value> r = srcCounts(ids, true);
   std::string o = "{\"counts\":[";
   for (size_t i = 0; i < ids.size(); i++) {
     if (i) o += ',';
@@ -1871,7 +1944,8 @@ static Reply cmdStats(const Value &) {
   o += ",\"idleReleases\":"; js::jnum(o, (double)g_idleReleases);
   o += ",\"idleChecks\":"; js::jnum(o, (double)g_idleChecks);
   o += ",\"memoryBound\":{\"innerMB\":"; js::jnum(o, std::round(g_bounds.inner / 1e6));
-  o += ",\"hardMB\":"; js::jnum(o, std::round(g_libHard / 1e6)); o += ",\"heldOff\":"; o += g_floorAfterCheck ? "true" : "false"; o += '}';
+  o += ",\"hardMB\":"; js::jnum(o, std::round(g_libHard / 1e6)); o += ",\"heldOff\":"; o += g_floorAfterCheck ? "true" : "false";
+  o += ",\"physMB\":"; js::jnum(o, std::round(g_physBytes / 1e6)); o += ",\"computedReleases\":"; js::jnum(o, (double)g_memReleases); o += '}';
   {  // a build with direct FSDB read: the thread default for an FSDB open's scan and check (CPU affinity, at most 16)
     const Value dt = js::get(lib::call(lib::F.sourceInfo, {}), "directThreads");
     if (!js::undef(dt)) { o += ",\"directThreads\":"; js::jval(o, dt); }
@@ -1906,7 +1980,7 @@ static Reply cmdStats(const Value &) {
 // ================================================================ dispatch
 static const std::unordered_set<std::string> kKnown = {"open", "children", "close", "cancel", "window", "count", "valueAt", "edge", "search",
                                                        "free", "stats", "signals", "aliasHints", "derive", "searchAll", "searchText",
-                                                       "clockVerify", "clockInfo", "warm", "verify", "findNames"};
+                                                       "clockVerify", "clockInfo", "warm", "verify", "findNames", "assertions"};
 
 // ================================================================ derive (derived signals)
 // derive {expr} -> {signalId, width, count, bits, xz, operands, materialized}: a signal computed from stored ones,
@@ -2135,11 +2209,21 @@ static Reply dispatch(const Value &req) {
   if (cv.type() != T::Str || !kKnown.count(cmd)) return err("unknown command " + cmd);
   if (cmd == "open") { wdReset(); return cmdOpen(req); }
   if (cmd == "close") { closeFile(); return res("{}"); }
+  if (g_f.open) sigDrain();
   if (g_f.open) checkRunning();  // every command: once the lazy check has ended, the bound is set again before it runs
   if (cmd == "stats") return cmdStats(req);
   if (!g_f.open) return err("no file open");
   if (cmd == "children") return cmdChildren(req);
   if (cmd == "findNames") return cmdFindNames(req);
+  if (cmd == "assertions") {  // {netlistId, t0?, t1?} -> {words, records: [[time, begin, word], ...]} (spec/ext/assertion-records.md)
+    const Value nv = js::get(req, "netlistId"), a = js::get(req, "t0"), b = js::get(req, "t1");
+    if (nv.type() != T::Num) return err("assertions needs a netlistId (from children)");
+    if ((a.type() == T::Undef) != (b.type() == T::Undef) || (a.type() != T::Undef && (a.type() != T::Num || b.type() != T::Num))) return err("assertions: give both t0 and t1 (numbers), or neither");
+    std::string e; const Value r = lib::call(lib::F.assertionRecords, {N(nv.p->n), N(a.type() == T::Num ? a.p->n : -1), N(b.type() == T::Num ? b.p->n : -1)}, &e);
+    if (!e.empty()) return err(e);
+    if (r.type() != T::Str) return err("assertions: no answer");
+    return res(js::String(r));
+  }
   if (cmd == "verify") {  // the whole-file check on demand: {ok, error?, ms}; a refusal has code fileRefused
     if (js::Number(js::get(lib::call(lib::F.checkNow, {}), "state")) == 4) holdBoundsForCheck();  // (a deferred check starts here)
     const Value v = lib::call(lib::F.verifyFile, {});
@@ -2154,7 +2238,9 @@ static Reply dispatch(const Value &req) {
     const Value cn = lib::call(lib::F.checkNow, {});
     if (js::truthy(js::get(cn, "lazy"))) {  // lazy FSDB open: the answer is verified only if the check had passed before it was built
       const bool before = js::Number(js::get(cn, "state")) == 1;
+      const size_t from = sigLinesNow();
       Reply r = dispatchValue(cmd, req);
+      r.sigFrom = from;
       if (r.ok) {
         const std::string why2 = js::String(lib::call(lib::F.checkFile, {}));
         if (!why2.empty()) return err(why2, "fileRefused");
@@ -2371,7 +2457,7 @@ int main(int argc, char **argv) {
   if (const char *c = getenv("WISP_COLD_RANGE")) { if (*c) { const double v = atof(c); if (v == v) g_set.coldRange = v; } }
   // the one block cache of the process: the library's decoded-block LRU (--cache-mb, else WCB_BLOCK_LRU_MB, else 256 MB)
   if (!cacheMb.empty() && !getenv("WCB_BLOCK_LRU_MB")) setenv("WCB_BLOCK_LRU_MB", cacheMb.c_str(), 1);
-  {  // CACHE_BYTES: --cache-mb, else env WISP_CACHE_MB, else 1024e6
+  {  // CACHE_BYTES: --cache-mb, else env WISP_CACHE_MB, else 2048e6
     const char *fc = getenv("WISP_CACHE_MB");
     const std::string cm = !cacheMb.empty() ? cacheMb : (fc ? std::string(fc) : std::string());
     char *end = nullptr;
@@ -2384,6 +2470,7 @@ int main(int argc, char **argv) {
   g_set.threads = std::max(1u, std::min(8u, th ? th : 1u));
   lib::bind();
   wisp_set_refuse_hook(onRefuse);  // (lazy FSDB open: the withdrawal line)
+  wisp_set_sigrefuse_hook(onSigRefuse);  // (and one signal's)
   Pool pool(g_set.threads);
   g_pool = &pool;
   {
@@ -2470,6 +2557,8 @@ int main(int argc, char **argv) {
         if (!cancelled && r.ok && r.raw.empty() && g_f.open) r.damaged = wisp_meta_damage();  // once a META page failed: every later successful reply says so
         if (cancelled) cancelledLine(it->id);
         else emitReply(it->id, r, ms);
+        // WISP_VERIFY_START reply (the default): the first value reply is out, the whole-file check starts now
+        if (!cancelled && r.verified == 0 && g_f.open && js::truthy(js::get(lib::call(lib::F.checkNow, {}), "afterReply")) && js::truthy(lib::call(lib::F.verifyStart, {}))) holdBoundsForCheck();
         break;
       }
     }

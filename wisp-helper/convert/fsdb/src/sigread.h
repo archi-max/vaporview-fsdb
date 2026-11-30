@@ -24,11 +24,15 @@
 #include "plan_cap.h"
 #include "plan_names.h"
 #include <set>
+#include <array>
+#include <chrono>
+#include <iterator>
 #include <stdexcept>
 #include <thread>
 #include <atomic>
 #include <tuple>
 #include <algorithm>
+#include <cstdlib>
 #include <string_view>
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -184,7 +188,8 @@ struct PairHash { size_t operator()(const std::pair<uint32_t, uint64_t>& k) cons
 // names != nullptr (or SIGREAD_PLAN_CHECK=names, for the tests): the declarations are read into a Names table (each head
 // once; the duplicate check on (scope node, leaf) keys) and the table is kept for the caller. Same checks, same order,
 // same messages as without it.
-inline bool check_plan(const fplan::StructPlan& sp, uint64_t file_size, std::string& err, WinTab* out = nullptr, Names* names_out = nullptr) {
+// empty_ok (named open): a plan with no stream (only computed names asked) passes the count check
+inline bool check_plan(const fplan::StructPlan& sp, uint64_t file_size, std::string& err, WinTab* out = nullptr, Names* names_out = nullptr, bool empty_ok = false) {
   Names names_local; Names* NT = names_out;
   if (!NT) if (const char* e = getenv("SIGREAD_PLAN_CHECK")) if (!strcmp(e, "names")) NT = &names_local;
   if (const char* e = getenv("SIGREAD_PLAN_CHECK")) if (!strcmp(e, "sets")) {
@@ -196,7 +201,7 @@ inline bool check_plan(const fplan::StructPlan& sp, uint64_t file_size, std::str
   if (sp.size != file_size) { err = "source size changed"; return false; }
   const uint64_t nt = sp.periods.size();
   if (fail(fsdbplan::window_count(sp.windows.size())) || fail(fsdbplan::file_times(sp.scale, sp.tmin, sp.tmax)) ||
-      fail(fsdbplan::counts(sp.bus.size(), sp.index_blk.size(), nt, sp.vars.size()))) return false;
+      fail(fsdbplan::counts(sp.bus.size(), sp.index_blk.size(), nt, sp.vars.empty() && empty_ok ? 1 : sp.vars.size()))) return false;
   for (auto& b : sp.bus) if (fail(fsdbplan::block(b, nt, file_size))) return false;
   for (auto& b : sp.index_blk) if (fail(fsdbplan::block(b, nt, file_size))) return false;
   uint64_t deltas = 0; for (auto& p : sp.periods) { deltas += p.delta.size(); if (fail(fsdbplan::period(p, sp.tmin, sp.tmax, p.delta.size(), deltas))) return false; }
@@ -365,7 +370,10 @@ inline bool check_plan_sets(const fplan::StructPlan& sp, uint64_t file_size, std
 // Port-link options for open(), the same switches as the wrapper's: FSDB2WCZ_PORT_LINKS (port_links),
 // FSDB2WCZ_FULL_SCOPE (full_scope) and FSDB2WCZ_FORCE_LOG (force_log). The defaults are the wrapper's defaults (links ON
 // with the full-scope declaration, no force log). full_scope and force_log apply only with port_links.
-struct LinkOptions { bool port_links = true; bool full_scope = true; std::string force_log; };
+// keep_late: streams that start after the dump start are planned (vars()); the late-start rule still refuses each one on its first
+// use (check / changes_planes checked), so only a reader that asks for the unchecked rows of such a stream gets them
+// keep_derived: the stored prefix of each reader-computed stream is planned (fplan Options::derived_prefix)
+struct LinkOptions { bool port_links = true; bool full_scope = true; std::string force_log; bool keep_late = false; bool carrier_streams = false; bool keep_derived = false; bool own_streams = false; };   // carrier_streams, own_streams: fplan Options::carrier_streams, own_streams (File::own_streams)
 
 class File {
  public:
@@ -373,7 +381,7 @@ class File {
   using Planes = std::function<void(uint64_t t, const uint8_t* planes, size_t len)>;  // value plane, then unknown plane
   using TypedChange = std::function<void(uint64_t t, const std::string& value)>;
   File(const File&) = delete; File& operator=(const File&) = delete;
-  ~File() { if (map_ && map_ != MAP_FAILED) munmap(map_, n_); }
+  ~File() { list_stop_ = true; if (list_thr_.joinable()) list_thr_.join(); if (links_thr_.joinable()) links_thr_.join(); if (map_ && map_ != MAP_FAILED) munmap(map_, n_); }
 
   // cache_bytes: decoded-block cache shared by all threads of this File (0 = 64 MiB). nullptr + err on rejection.
   // converter_refusals = true: open as the converter's two attempts do. Plan, apply the per-stream rules to every stream
@@ -420,9 +428,292 @@ class File {
     return f;
   }
 
+  // Named open: the lazy open planned for the asked names only (their scopes' declarations, their
+  // streams' index chains; no port links, no whole-file names table). Every asked name that this open cannot serve is in
+  // fallback (name -> reason: not declared in its scope here, refused by the planner, or not a stored stream); the caller
+  // reads those through a full open. Names are full names as full() prints them, with or without the [l:r] suffix.
+  static std::unique_ptr<File> open_named(const std::string& path, const std::vector<std::string>& names, std::string& err,
+                                          std::vector<std::pair<std::string, std::string>>& fallback, size_t cache_bytes = 0,
+                                          int threads = 0, const LinkOptions& lo = {}, const std::vector<uint64_t>& ids = {}) {
+    std::unique_ptr<File> f(new File()); f->cap_ = cache_bytes ? cache_bytes : (size_t(64) << 20); f->threads_ = threads; f->crc_ = false; f->lo_ = lo;
+    f->compact_ = true;  // the names as the planner's table (as the helper's lazy open)
+    f->named_names_ = names;
+    f->named_ids_ = ids;  // also plan every scope holding a declaration with one of these IDs (ids_text(): their FSIDS1 rows)
+    std::set<std::string> sc;
+    for (auto& nm : names) { int depth = 0; for (size_t i = 0; i < nm.size(); i++) { if (nm[i] == '[') depth++; else if (nm[i] == ']') depth--; else if (nm[i] == '.' && !depth) sc.insert(nm.substr(0, i)); } }
+    if (sc.empty() && ids.empty()) { err = "named open: no scope in the asked names"; return nullptr; }
+    f->named_.assign(sc.begin(), sc.end());
+    int fd = ::open(path.c_str(), O_RDONLY); if (fd < 0) { err = "cannot open " + path; return nullptr; }
+    struct stat st{}; if (fstat(fd, &st) || st.st_size <= 0) { ::close(fd); err = "cannot stat " + path; return nullptr; }
+    f->n_ = size_t(st.st_size); f->map_ = mmap(nullptr, f->n_, PROT_READ, MAP_PRIVATE, fd, 0); ::close(fd);
+    if (f->map_ == MAP_FAILED) { err = "cannot map " + path; return nullptr; }
+    // (port links: the planner decodes them only when an asked name or ID has no stream of its own, and then plans the
+    // members of the asked nets too, so the link rules see the whole net)
+    if (!f->plan({}, err)) return nullptr;
+    f->serve_names(names, fallback);
+    if (!f->add_off_carriers(err)) return nullptr;
+    return f;
+  }
+
+  // ---- The default open (API first; the bodies follow in the next commits and return false with err until then) ----
+  // open_tree: the scope tree, the counts and the time header; no stream is planned and no declaration is listed. Every
+  // later call below works on this File; values come through plan_ords() (or plan_more()) on first request.
+  // Ids: a declared name's id is its declaration's file-order ordinal (Decl::ord): the k-th variable record of the file
+  // (later tree directories continue the count), so it is the same in every open of the same file and needs no listing.
+  // A record that declares several names (struct and package fields) gives each name the same ord and its own sub. A name
+  // a scope record declares takes ord = tree_counts().records + the index of that scope record.
+  struct TreeScope { uint32_t scope = 0; uint32_t parent = UINT32_MAX; std::string name; uint32_t kind = 0; };  // scope: the interned scope name id; name: last component
+  struct TreeDecl { uint64_t ord = 0; uint32_t sub = 0; std::string name; uint64_t native_id = 0; int64_t bits = 0, left = 0, right = 0; uint8_t kind = 0; };  // name: last component; kind: 0 bit vector, 1 real, 2 string, 3 event, 4 declared with no values
+  struct TreeCounts { uint64_t scopes = 0; uint64_t records = 0; uint64_t names = 0; bool names_exact = false; };  // names exact once the listing has run
+  static std::unique_ptr<File> open_tree(const std::string& path, std::string& err, size_t cache_bytes = 0, int threads = 0, const LinkOptions& lo = {}) {
+    std::unique_ptr<File> f(new File()); f->cap_ = cache_bytes ? cache_bytes : (size_t(64) << 20); f->threads_ = threads; f->crc_ = false; f->lo_ = lo;
+    f->compact_ = true; f->tree_mode_ = true; f->path_ = path;
+    int fd = ::open(path.c_str(), O_RDONLY); if (fd < 0) { err = "cannot open " + path; return nullptr; }
+    struct stat st{}; if (fstat(fd, &st) || st.st_size <= 0) { ::close(fd); err = "cannot stat " + path; return nullptr; }
+    f->n_ = size_t(st.st_size); f->map_ = mmap(nullptr, f->n_, PROT_READ, MAP_PRIVATE, fd, 0); ::close(fd);
+    if (f->map_ == MAP_FAILED) { err = "cannot map " + path; return nullptr; }
+    f->ncache_ = std::make_shared<fplan::NamedCache>();
+    if (f->lo_.port_links) { File* g = f.get(); f->links_thr_ = std::thread([g] { fplan::prefetch_links((const uint8_t*)g->map_, g->n_, g->ncache_.get()); }); }  // beside the tree read: ready by the first value request
+    if (!fplan::tree_info((const uint8_t*)f->map_, f->n_, f->ncache_.get(), f->tree_, err)) return nullptr;
+    // ids travel as JSON numbers (exact below 2^53): (ord + 1) | (sub << 32), so ord + 1 < 2^32 and sub < 2^21
+    if (f->tree_.records + f->tree_.parent.size() >= (uint64_t(1) << 32) - 1) { err = "this FSDB file has too many variable and scope records for the open's ids (2^32)"; return nullptr; }
+    f->sp_.scale = f->tree_.scale; f->sp_.tmin = f->tree_.tmin; f->sp_.tmax = f->tree_.tmax;
+    f->kids_.assign(f->tree_.parent.size(), {});
+    for (size_t i = 0; i < f->tree_.parent.size(); i++) { const uint32_t p = f->tree_.parent[i]; if (p == UINT32_MAX) f->tops_.push_back(uint32_t(i)); else if (p < f->kids_.size()) f->kids_[p].push_back(uint32_t(i)); }
+    f->tree_counts_.scopes = f->tree_.parent.size(); f->tree_counts_.records = f->tree_.records; f->tree_counts_.names = f->tree_.records;
+    return f; }
+  TreeCounts tree_counts() const { std::lock_guard<std::mutex> g(list_mu_); return tree_counts_; }
+  // the top scopes, and one scope's sub-scopes and every name declared in it (complete; cached after the first call)
+  bool top_scopes(std::vector<TreeScope>& out, std::string& err) { out.clear();
+    if (!tree_mode_) { err = "top_scopes: not an open_tree File"; return false; }
+    for (uint32_t t : tops_) out.push_back(tree_scope(t)); return true; }
+  bool children(uint32_t scope, std::vector<TreeScope>& subs, std::vector<TreeDecl>& decls, std::string& err) {
+    subs.clear(); decls.clear();
+    if (!tree_mode_) { err = "children: not an open_tree File"; return false; }
+    if (scope >= kids_.size()) { err = "children: no such scope"; return false; }
+    for (uint32_t k : kids_[scope]) subs.push_back(tree_scope(k));
+    const std::vector<TreeDecl>* d = scope_decls_of(scope_full(scope), err); if (!d) return false;
+    decls = *d; return true; }
+  // the full name of a declaration (seeks to its record through the scope links; no children call needed first)
+  bool name_of(uint64_t ord, uint32_t sub, std::string& full, std::string& err) { full.clear();
+    std::string sc; if (!fplan::ord_scope(ncache_.get(), ord, sc, err)) return false;
+    const std::vector<TreeDecl>* d = scope_decls_of(sc, err); if (!d) return false;
+    for (auto& x : *d) if (x.ord == ord && x.sub == sub) { full = sc + "." + x.name; return true; }
+    err = "name_of: no declaration at this position"; return false; }
+  // the signal id of a declaration, a JSON-safe number: (ord + 1) | (sub << 32). Unique by construction (ord and sub
+  // give one declaration); open_tree refuses a file whose ord + 1 would reach 2^32 and children() one whose sub would
+  // reach 2^21, so every id is below 2^53, and every sub-0 declaration's id is below 2^32. 0 is never an id.
+  static uint64_t id_of(uint64_t ord, uint32_t sub) { return (ord + 1) | (uint64_t(sub) << 32); }
+  // the (ord, sub) of a signal id; false: not an id this open gives (0 in the low 32 bits, or sub at or above 2^21)
+  static bool ord_of(uint64_t id, uint64_t& ord, uint32_t& sub) {
+    const uint64_t lo = id & 0xffffffffu, hi = id >> 32; if (!lo || hi >= (uint64_t(1) << 21)) return false;
+    ord = lo - 1; sub = uint32_t(hi); return true; }
+  // the declaration with this signal id and its scope's full name (nullptr with err: not an id, or no such declaration)
+  const TreeDecl* decl_of(uint64_t id, std::string& scope, std::string& err) {
+    uint64_t ord; uint32_t sub; if (!ord_of(id, ord, sub)) { err = "decl_of: not a signal id"; return nullptr; }
+    return decl_of(ord, sub, scope, err); }
+  // the declaration at (ord, sub) and its scope's full name (nullptr with err: no such declaration)
+  const TreeDecl* decl_of(uint64_t ord, uint32_t sub, std::string& scope, std::string& err) {
+    if (!fplan::ord_scope(ncache_.get(), ord, scope, err)) return nullptr;
+    const std::vector<TreeDecl>* d = scope_decls_of(scope, err); if (!d) return nullptr;
+    for (auto& x : *d) if (x.ord == ord && x.sub == sub) return &x;
+    err = "name_of: no declaration at this position"; return nullptr; }
+  // plan_ords with the unserved declarations as Refusal records: each (position in ords, index into refusals()). A name
+  // the plan already refused keeps its record; any other gets one appended (scope, name, bits, left, right, is_string,
+  // nonbit from the declaration; id = its value ID, 0 if none). The indexes stay valid: refusals() only grows at its front
+  // part (the per-stream refusals follow it).
+  bool plan_ords(const std::vector<std::pair<uint64_t, uint32_t>>& ords, std::vector<std::pair<size_t, size_t>>& unserved, std::string& err) {
+    unserved.clear(); std::vector<std::pair<std::string, std::string>> un; if (!plan_ords(ords, un, err)) return false;
+    if (un.empty()) return true;
+    std::unordered_map<std::string, size_t> why; for (auto& u : un) why.emplace(u.first, why.size());
+    std::lock_guard<std::mutex> g(mu_);
+    std::unordered_map<std::string, size_t> have; for (size_t i = 0; i < refused_.size(); i++) have.emplace(refused_[i].full_name, i);
+    for (size_t i = 0; i < ords.size(); i++) {
+      std::string sc, e, full; const TreeDecl* d = decl_of(ords[i].first, ords[i].second, sc, e);
+      full = d ? sc + "." + d->name : std::to_string(ords[i].first) + ":" + std::to_string(ords[i].second);
+      auto w = why.find(full); if (w == why.end()) continue;
+      auto h = have.find(full); if (h != have.end()) { unserved.push_back({i, h->second}); continue; }
+      Refusal x; x.full_name = full; x.reason = un[w->second].second;
+      if (d) { x.id = d->native_id; x.bits = d->bits; x.left = d->left; x.right = d->right; x.is_string = d->kind == 2; x.nonbit = d->kind == 1 ? 1 : d->kind == 3 ? 2 : 0;
+        x.name = d->name; x.scope = split_scope(sc); }
+      have.emplace(full, refused_.size()); unserved.push_back({i, refused_.size()}); refused_.push_back(std::move(x)); }
+    return true; }
+  // the typed() index of a real or string declaration after plan_ords (SIZE_MAX: none planned, or not real or string)
+  size_t typed_of_ord(uint64_t ord, uint32_t sub) {
+    auto it = ord_name_.find({ord, sub}); if (it == ord_name_.end()) return SIZE_MAX;
+    if (typed_ix_n_ != typed_.size()) { typed_ix_.clear(); for (size_t k = 0; k < typed_.size(); k++) for (auto& n : typed_[k].names) { std::string f; for (auto& c : n.first) { f += c; f += '.'; } typed_ix_.emplace(f + n.second, k); } typed_ix_n_ = typed_.size(); }
+    auto t = typed_ix_.find(it->second); return t == typed_ix_.end() ? SIZE_MAX : t->second; }
+  // a full scope name split at the dots outside brackets and outside escaped names (a component starting with '\' runs to its space)
+  static std::vector<std::string> split_scope(const std::string& s) {
+    std::vector<std::string> out; size_t a = 0, i = 0; int depth = 0; bool esc = false;
+    for (; i < s.size(); i++) { const char c = s[i]; if (i == a && c == '\\') esc = true; if (esc) { if (c == ' ') esc = false; continue; }
+      if (c == '[') depth++; else if (c == ']') depth--; else if (c == '.' && !depth) { out.push_back(s.substr(a, i - a)); a = i + 1; } }
+    out.push_back(s.substr(a)); return out; }
+  // plan the streams of these declarations (any ord of the file); unserved: one reason per (ord, sub) that has no values
+  bool plan_ords(const std::vector<std::pair<uint64_t, uint32_t>>& ords, std::vector<std::pair<std::string, std::string>>& unserved, std::string& err) {
+    unserved.clear(); err.clear(); std::vector<std::string> names; std::vector<std::pair<uint64_t, uint32_t>> keys;
+    for (auto& o : ords) { std::string nm, e; if (!name_of(o.first, o.second, nm, e)) { unserved.push_back({std::to_string(o.first) + ":" + std::to_string(o.second), e}); continue; }
+      ord_name_[o] = nm; names.push_back(nm); }
+    if (names.empty()) return true;
+    std::vector<std::pair<std::string, std::string>> un;
+    if (links_thr_.joinable()) links_thr_.join();  // the port links decoded since the open
+    if (!tree_planned_) {  // the first plan: as open_named of these names
+      named_names_ = names; std::set<std::string> sc;
+      for (auto& nm : names) { int depth = 0; for (size_t i = 0; i < nm.size(); i++) { if (nm[i] == '[') depth++; else if (nm[i] == ']') depth--; else if (nm[i] == '.' && !depth) sc.insert(nm.substr(0, i)); } }
+      named_.assign(sc.begin(), sc.end());
+      if (!plan({}, err)) return false; tree_planned_ = true; serve_names(names, un);
+    } else if (!plan_more({}, names, err, un)) return false;
+    unserved.insert(unserved.end(), un.begin(), un.end()); return true; }
+  // the vars() index serving a declaration after plan_ords (SIZE_MAX: not planned or no stream of its own)
+  size_t var_of_ord(uint64_t ord, uint32_t sub) const {
+    auto it = ord_name_.find({ord, sub}); if (it == ord_name_.end()) return SIZE_MAX;
+    auto v = named_ix_.find(it->second); if (v != named_ix_.end()) return v->second;
+    auto x = extra_ix_.find(it->second); return x != extra_ix_.end() ? x->second : SIZE_MAX; }
+  // the background listing: a whole lazy open of the same file on its own thread (every name, for name search and the
+  // exact counts), then the whole-file stream check over every stream of the file (check(), as the whole open's
+  // background check). state 0 not started, 1 listing, 2 checking, 3 done, 4 refused (err: the open's refusal, or the
+  // first stream check that failed on a damaged file). names: the listed names (with aliases); refused, typed: the
+  // whole open's refusal and typed-row counts; bad_streams: streams the per-stream rules refuse (which ones: bad_streams()).
+  struct ListingState { int state = 0; uint64_t names = 0, refused = 0, typed = 0, streams = 0, streams_checked = 0, bad_streams = 0; std::string err; double list_s = 0, check_s = 0; };
+  ListingState listing_state() const { std::lock_guard<std::mutex> g(list_mu_); return listing_; }
+  void start_listing() {
+    if (list_thr_.joinable() || !tree_mode_) return;
+    { std::lock_guard<std::mutex> g(list_mu_); listing_.state = 1; }
+    list_thr_ = std::thread([this] {
+      auto clk = [] { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); };
+      const double t0 = clk(); std::string e;
+      std::shared_ptr<File> w(open_lazy(path_, e, cap_, threads_, lo_, /*compact=*/true).release());
+      if (!w) { std::lock_guard<std::mutex> g(list_mu_); listing_.state = 4; listing_.err = e; return; }
+      const double t1 = clk();
+      { std::lock_guard<std::mutex> g(list_mu_); listing_.state = 2; listing_.names = w->names() ? w->names()->slots() : 0; listing_.refused = w->refusals().size();
+        listing_.typed = w->typed().size(); listing_.streams = w->vars().size(); listing_.list_s = t1 - t0; list_file_ = w; tree_counts_.names = listing_.names; tree_counts_.names_exact = true; }
+      std::atomic<uint64_t> bad{0}, done{0}; std::atomic<size_t> next{0}; std::atomic<bool> failed{false}; std::string ferr; std::mutex fm;
+      const size_t NV = w->vars().size(); const unsigned T = threads_ > 0 ? unsigned(threads_) : std::max(1u, std::thread::hardware_concurrency());
+      auto work = [&] { std::string why, e2;
+        for (size_t i; !list_stop_ && !failed && (i = next.fetch_add(1)) < NV;) {
+          if (!w->check(w->vars()[i].id, why, e2)) { std::lock_guard<std::mutex> g(fm); if (!failed.exchange(true)) ferr = e2; return; }
+#ifdef SIGREAD_TEST_HOOKS
+          if (const char* tb = getenv("SIGREAD_TEST_BAD_EVERY")) if (why.empty() && atoi(tb) > 0 && i % size_t(atoi(tb)) == 0) why = "test-only bad stream";  // TEST-ONLY: every Nth stream refused
+#endif
+          if (!why.empty()) { bad++; std::lock_guard<std::mutex> g(list_mu_); bad_.push_back({i, why}); }
+          if ((++done & 1023) == 0) { std::lock_guard<std::mutex> g(list_mu_); listing_.streams_checked = done; listing_.bad_streams = bad; } } };
+      { std::vector<std::thread> th; for (unsigned k = 1; k < T; k++) th.emplace_back(work); work(); for (auto& t : th) t.join(); }
+      if (failed) { std::lock_guard<std::mutex> g(list_mu_); listing_.state = 4; listing_.err = ferr; return; }
+      std::lock_guard<std::mutex> g(list_mu_); listing_.streams_checked = done; listing_.bad_streams = bad; listing_.check_s = clk() - t1;
+      if (!list_stop_) listing_.state = 3; });
+  }
+  // the streams the background check refused so far (all of them once state is 3), each with its value ID, the reason and
+  // every name that reads it (the var and its aliases): full name and signal id (id_of; 0 if the tree has no declaration
+  // of that name), so a reader withdraws exactly those signals. In check order (threads: not file order).
+  struct BadStream { uint64_t native_id = 0; std::string why; std::vector<std::pair<std::string, uint64_t>> names; };
+  bool bad_streams(std::vector<BadStream>& out, std::string& err) {
+    out.clear(); std::vector<std::pair<size_t, std::string>> b; std::shared_ptr<File> w;
+    { std::lock_guard<std::mutex> g(list_mu_); b = bad_; w = list_file_; }
+    if (b.empty()) return true;
+    if (!w) { err = "bad_streams: no listing"; return false; }
+    auto sid = [&](const std::vector<std::string>& sc, const std::string& nm) -> uint64_t {
+      std::string s, e; for (auto& c : sc) { if (!s.empty()) s += "."; s += c; }
+      const std::vector<TreeDecl>* d = scope_decls_of(s, e); if (!d) return 0;
+      for (auto& x : *d) if (x.name == nm) return id_of(x.ord, x.sub);
+      return 0; };
+    auto full = [](const std::vector<std::string>& sc, const std::string& nm) { std::string s; for (auto& c : sc) s += c + "."; return s + nm; };
+    const Names* N = w->names(); const bool slots = N && N->off.size() == w->vars().size() + 1;  // (the compact listing: names as slots)
+    for (auto& x : b) { const Var& v = w->vars()[x.first]; BadStream r; r.native_id = v.id; r.why = x.second;
+      if (slots) for (uint64_t k = N->off[x.first]; k < N->off[x.first + 1]; k++) { const auto sc = N->path(N->node[k]); r.names.push_back({N->full(k), sid(sc, N->str[N->leaf[k]])}); }
+      else { r.names.push_back({full(v.scope, v.name), sid(v.scope, v.name)});
+        for (auto& al : v.aliases) r.names.push_back({full(al.scope, al.name), sid(al.scope, al.name)}); }
+      out.push_back(std::move(r)); }
+    return true; }
+  // the listing's File (every name: names(), refusals(), typed()) once state is 2 or later, else nullptr
+  const File* listing_file() const { std::lock_guard<std::mutex> g(list_mu_); return list_file_.get(); }
+
+  // plan_more: plan more names and value IDs into this open, with the same map and LinkOptions. The new part is planned
+  // alone (the scopes of the new names, the declarations of the new IDs), starting from this open's declaration skim,
+  // scope tree and decoded port links (ncache_), and appended to the open: earlier vars() indexes and decoded blocks
+  // stay valid. When the new part cannot be appended (its file tables, records, names or stream windows clash with the
+  // open's), the union of every ask is planned again, as open_named of the union plans it; last_plan_more() says which.
+  // unserved: one reason per asked name that this open cannot serve, and per asked ID with no planned declaration. It
+  // must not run while another thread reads this File.
+  bool plan_more(const std::vector<uint64_t>& ids, const std::vector<std::string>& names, std::string& err,
+                 std::vector<std::pair<std::string, std::string>>& unserved) {
+    unserved.clear(); err.clear(); last_more_.clear();
+    std::vector<std::string> new_names; std::vector<uint64_t> new_ids;
+    { std::unordered_set<std::string> seen(named_names_.begin(), named_names_.end());  // sets: a std::find per name was quadratic
+      for (auto& nm : names) if (seen.insert(nm).second) { named_names_.push_back(nm); new_names.push_back(nm); } }
+    { std::unordered_set<uint64_t> seen(named_ids_.begin(), named_ids_.end());
+      for (uint64_t id : ids) if (seen.insert(id).second) { named_ids_.push_back(id); new_ids.push_back(id); } }
+    std::set<std::string> sc(named_.begin(), named_.end()), add;  // add: the scopes of the new names (a planned scope plans only the asked streams)
+    for (auto& nm : new_names) { int depth = 0; for (size_t i = 0; i < nm.size(); i++) { if (nm[i] == '[') depth++; else if (nm[i] == ']') depth--; else if (nm[i] == '.' && !depth) add.insert(nm.substr(0, i)); } }
+    sc.insert(add.begin(), add.end()); named_.assign(sc.begin(), sc.end());
+    bool full = !compact_ || getenv("SIGREAD_PLAN_MORE_FULL");  // (tests: the union re-plan)
+    if (!full && (!add.empty() || !new_ids.empty())) {
+      std::string why; const int r = plan_append(std::vector<std::string>(add.begin(), add.end()), new_ids, new_names, err, why);
+      if (r < 0) return false;
+      if (r == 0) { full = true; last_more_ = "union: " + why; } else last_more_ = "appended";
+    } else if (!full) last_more_ = "nothing new";
+    if (full) { if (last_more_.empty() || last_more_ == "nothing new") last_more_ = "union"; if (!plan({}, err)) return false; named_ix_.clear(); extra_ix_.clear(); }
+    std::vector<std::pair<std::string, std::string>> fb; serve_names(full ? named_names_ : names, fb);
+    if (!add_off_carriers(err)) return false;
+    std::set<std::string> asked(names.begin(), names.end()); for (auto& x : fb) if (asked.count(x.first)) unserved.push_back(x);
+    std::unordered_map<uint64_t, size_t> rf;  // the first refusal of each ID (a scan of refused_ per ID was quadratic)
+    for (uint64_t id : ids) if (index_.find(id) == IdIndex::none) {
+      if (rf.empty()) for (size_t i = refused_.size(); i-- > 0;) rf[refused_[i].id] = i;
+      std::string why = "no planned declaration with this ID";
+      auto it = rf.find(id); if (it != rf.end()) why = "refused in the named open: " + refused_[it->second].reason;
+      unserved.push_back({std::to_string(id), why}); }
+    return true;
+  }
+  // the declared width and range of each asked value ID (each distinct ID once, in asked order), from the declaration
+  // records only: no stream is planned and vars() does not change. A named open reuses its declaration skim.
+  bool widths(const std::vector<uint64_t>& ids, std::vector<fplan::IdWidth>& out, std::string& err) {
+    if (!ncache_) ncache_ = std::make_shared<fplan::NamedCache>();
+    return fplan::id_widths((const uint8_t*)map_, n_, ids, ncache_.get(), out, err); }
+  // open_named with port links on: each asked value ID as this open reads it (on: the ID its values come from and whether
+  // it has values) and as an open with port links off would (off), from the same plan. declared = false: no planned
+  // declaration has the ID. ids_text_off(): the FSIDS1 rows as resolved with port links off (open_named with IDs).
+  struct LinkView { uint64_t id = 0; bool declared = false; uint64_t on = 0, off = 0; bool on_values = false, off_values = false; };
+  bool link_views(const std::vector<uint64_t>& ids, std::vector<LinkView>& out, std::string& err) const {
+    out.clear(); err.clear();
+    if (!lo_.port_links || (named_.empty() && named_ids_.empty())) { err = "link views need a named open with port links on"; return false; }
+    for (uint64_t id : ids) { LinkView v; v.id = id; auto it = lview_.find(id);
+      if (it != lview_.end()) { v.declared = true; v.on = it->second.on; v.off = it->second.off; v.on_values = it->second.on_values; v.off_values = it->second.off_values; }
+      out.push_back(v); }
+    return true; }
+  const std::string& ids_text_off() const { return ids_off_; }
+  // how the last plan_more planned: "appended" (vars() kept, new vars after them), "nothing new", or "union..." (re-planned)
+  const std::string& last_plan_more() const { return last_more_; }
+  const std::string& last_plan_more_stats() const { return more_stats_; }  // (DEV) the appended plan's planner phase marks and the merge times
+
+ private:
+  // open_named / plan_more: map each asked name to its var (named_ix_); the others go to fallback with the reason
+  void serve_names(const std::vector<std::string>& names, std::vector<std::pair<std::string, std::string>>& fallback) {
+    File* f = this; const LinkOptions& lo = lo_;
+    const char* NOIX = "extended ID has no qualified value index";
+    std::unordered_map<std::string, size_t> by; std::unordered_map<std::string, std::string> refd;
+    auto bare = [](const std::string& x) { if (!x.empty() && x.back() == ']') { size_t b = x.rfind('['); if (b != std::string::npos) return x.substr(0, b); } return x; };
+    for (size_t k = 0; k < f->vars_.size(); k++) {
+      size_t kk = k;
+#ifdef SIGREAD_TEST_HOOKS
+      if (getenv("SIGREAD_TEST_NAMED_RED") && f->vars_.size() > 1) kk = (k + 1) % f->vars_.size();  // TEST-ONLY red: each name served from its neighbour's stream
+#endif
+      for (uint64_t sl = f->names_.off[k]; sl < f->names_.off[k + 1]; sl++) { const std::string a = f->names_.full(sl); by.emplace(a, kk); by.emplace(bare(a), kk); } }
+    for (auto& e : f->extra_ix_) { by.emplace(e.first, e.second); by.emplace(bare(e.first), e.second); }
+    for (auto& r : f->refused_) { refd.emplace(r.full_name, r.reason); refd.emplace(bare(r.full_name), r.reason); }
+    for (auto& nm : names) {
+      if (by.count(nm)) { f->named_ix_[nm] = by[nm]; continue; }
+      auto it = refd.find(nm);
+      std::string why = it == refd.end() ? "not served by the named open (not declared as a stored stream in its scope here)" : "refused in the named open: " + it->second;
+      if (it != refd.end() && it->second == NOIX) why += lo.port_links ? " (no stream of its own: a port copy the port-link rules did not link)" : " (no stream of its own: a port copy; port links are off)";
+      fallback.push_back({nm, why});
+    }
+  }
+ public:
+
   // the converter's plan consistency checks on this file's plan (open() already ran them and refuses on failure)
   bool plan_check(std::string& err) const { return check_plan(sp_, n_, err); }
   const std::vector<Var>& vars() const { return vars_; }
+  // open_named with IDs: the planned declarations as FSIDS1 rows (the planner's --ids text; every declaration of an asked ID)
+  const std::string& ids_text() const { return ids_text_; }
   // empties the decoded-block cache (blocks decode again on their next use); -> the bytes it held
   size_t drop_cache() { std::lock_guard<std::mutex> g(mu_); const size_t b = cached_; cache_.clear(); cached_ = 0; return b; }
   // the file's resident pages given back (a read-only private map: a later read faults them in again from the file)
@@ -434,6 +725,12 @@ class File {
   // value-carrying native IDs that no declaration references (+fsdbfile layout); the converter declares each one as
   // $unreferenced_value_ids.id_<ID> without values
   const std::vector<uint64_t>& unreferenced_ids() const { return unref_; }
+  // with LinkOptions::own_streams: the planner's own-stream list from this open's plan (fplan Result::own_streams)
+  const std::vector<uint64_t>& own_streams() const { return own_; }
+  uint64_t stored_streams() const { return stored_; }  // native IDs with a stream in the value index (0 before a plan)
+  // the IDs of the reader-computed streams (the planner's derived rows: a stored prefix, then computed); with keep_derived
+  // their prefix is planned as the stream, without it they are refused
+  const std::vector<uint64_t>& derived_ids() const { return derived_; }
   // the planned records of id's stream, in order (empty for an unknown or refused id). No decode, no per-stream check:
   // a stream refused on first use still lists its records here.
   std::vector<Record> records(uint64_t id) const {
@@ -452,6 +749,28 @@ class File {
     try { decode(vars_[ix], recs[k], [&](uint64_t t, const uint8_t* p, size_t len) { if (t > upto) throw detail::Stop{}; cb(t, p, len); }); }
     catch (const detail::Stop&) {} catch (const std::exception& e) { err = e.what(); return false; }
     return true; }
+  // record_planes with record k's own stream-header rule only (an in-place reader that reads part of a stream): the other
+  // records' headers and the late-start rule are left to stream_refusal / check (the reader runs them later over the whole
+  // stream). A stream already checked keeps its result; a refusing header of record k runs the whole per-stream check,
+  // so the reason is the converter's (its precedence over every record).
+  bool record_planes_own(uint64_t id, size_t k, uint64_t upto, const Planes& cb, std::string& err) {
+    const size_t ix = index_.find(id); if (ix == IdIndex::none) { err = "unknown or refused id " + std::to_string(id); return false; }
+    bool known = false;
+    { std::lock_guard<std::mutex> g(mu_); auto it = late_.find(id); if (it != late_.end()) { if (!it->second.empty()) { err = "refused: " + it->second; return false; } known = true; } }
+    const auto& recs = sp_.vars[ix].recs; if (k >= recs.size()) { err = "record index out of range"; return false; }
+    try {
+      if (!known) {
+        const auto& r = recs[k]; std::string w;
+        if (r.kind == 'B') w = fsdbraw::stream_header_refusal(*block(false, r.block), r.offset, vars_[ix].bits);
+        else if (r.kind == 'I') w = fsdbraw::stream_header_refusal(*block(true, r.index_blk), r.vc, vars_[ix].bits);
+        if (!w.empty()) { std::string why; if (!check(id, why, err)) return false; if (!why.empty()) { err = "refused: " + why; return false; } }
+      }
+      decode(vars_[ix], recs[k], [&](uint64_t t, const uint8_t* p, size_t len) { if (t > upto) throw detail::Stop{}; cb(t, p, len); });
+    }
+    catch (const detail::Stop&) {} catch (const std::exception& e) { err = e.what(); return false; }
+    return true; }
+  // the stream's per-stream result is known (check / stream_refusal / scan ran on it)
+  bool stream_checked(uint64_t id) const { std::lock_guard<std::mutex> g(mu_); return late_.count(id) > 0; }
   // planner refusals (at open) + per-stream refusals found so far (first use, or scan())
   std::vector<Refusal> refusals() const {
     std::lock_guard<std::mutex> g(mu_); auto r = refused_; std::map<uint64_t, std::string> lt(late_.begin(), late_.end());
@@ -459,7 +778,85 @@ class File {
       if (compact_) { x.node = names_.node[names_.off[k]]; x.name = names_.str[names_.leaf[names_.off[k]]]; } else { x.scope = v.scope; x.name = v.name; }
       x.bits = v.bits; x.left = v.left; x.right = v.right; x.stream = true; r.push_back(std::move(x)); }
     return r; }
+  // open_named with port links on: the refusals an open with port links off gives (planner refusals of that plan, plus
+  // the per-stream refusals found so far for the streams that plan has). ids_only = false: an open of the same names and
+  // IDs; true: an open of the asked IDs alone (no names: the scopes of the asked names are not planned whole). Same
+  // fields as refusals(); node is a names() node. Each links-off plan is built on its first call, from the open's cached
+  // skim and scope tree (NVDLA cones: about 0.15 s); a later plan_more adds the new names and IDs to it.
+  bool refusals_off(std::vector<Refusal>& out, std::string& err, bool ids_only = false) {
+    OffView& S = off_[ids_only ? 1 : 0];
+    if (!S.done && S.err.empty()) {
+      if (!lo_.port_links || !compact_ || (named_.empty() && named_ids_.empty())) S.err = "the links-off refusals need a named open with port links on";
+      else if (ids_only && named_ids_.empty()) S.err = "the links-off refusals by ID need asked IDs";
+      else { std::string e2; if (!plan_off(S, ids_only ? std::vector<std::string>() : named_, named_ids_, ids_only ? std::vector<std::string>() : named_names_, e2)) S.err = e2; } }
+    out.clear(); if (!S.done) { err = S.err; return false; }
+    std::lock_guard<std::mutex> g(mu_); out = S.ref; std::map<uint64_t, std::string> lt(late_.begin(), late_.end());
+    for (auto& kv : lt) if (!kv.second.empty() && S.ids.count(kv.first)) { const size_t k = index_.at(kv.first); const Var& v = vars_[k]; Refusal x; x.id = kv.first; x.full_name = var_full(k); x.reason = kv.second;
+      if (compact_) { x.node = names_.node[names_.off[k]]; x.name = names_.str[names_.leaf[names_.off[k]]]; } else { x.scope = v.scope; x.name = v.name; }
+      x.bits = v.bits; x.left = v.left; x.right = v.right; x.stream = true; out.push_back(std::move(x)); }
+    return true; }
   const std::string& label() const { return label_; }
+  // Per asked ID, what this open knows about it (open_named callers: one row per ID, in the asked order).
+  // declared: a planned declaration has this ID (bits/left/right: its declared range); refused: the planner refused it
+  // (reason in verdict, range from the refusal). records: its planned records (records() gives the chains).
+  // own_known/own_stream: with LinkOptions::own_streams, whether the ID is on a net where a port copy has its own stream.
+  // derived/derived_end: a reader-computed stream whose stored prefix ends at T (file units).
+  // check: the per-stream rules are run (stream header, late start; the same as the first read) and verdict is their
+  // reason, "" when accepted; first_t is the first stored change, late = first_t after the dump start (tBegin()).
+  struct IdStatus { uint64_t id = 0; bool declared = false, refused = false; int64_t bits = 0, left = 0, right = 0; size_t records = 0;
+    bool own_known = false, own_stream = false, derived = false; uint64_t derived_end = 0;
+    bool checked = false, late = false, has_first = false; uint64_t first_t = 0; std::string verdict;
+    uint64_t serving = 0; size_t serving_records = 0; };  // the stream that serves the ID's values (its FSIDS1 "resolved" ID; 0: none) and its record count
+  bool id_status(const std::vector<uint64_t>& ids, std::vector<IdStatus>& out, std::string& err, bool check_streams = true) {
+    out.clear(); err.clear(); std::unordered_map<uint64_t, size_t> rf;
+    // the serving stream of an ID: the planned var that serves the full name of its first FSIDS1 row (as a read by name
+    // does: the planner may file a name's values under another ID's stream), else the ID's own var
+    std::unordered_map<uint64_t, uint64_t> res;
+    if (!ids_text_.empty() && compact_) {
+      std::unordered_map<std::string, size_t> by;
+      for (size_t k = 0; k < vars_.size(); k++) for (uint64_t sl = names_.off[k]; sl < names_.off[k + 1]; sl++) by.emplace(names_.full(sl), k);
+      for (auto& e : extra_ix_) by.emplace(e.first, e.second);
+      size_t a = 0; while (a < ids_text_.size()) { size_t b = ids_text_.find('\n', a); if (b == std::string::npos) b = ids_text_.size();
+        if (ids_text_[a] != '#') { const char* p = ids_text_.c_str() + a; char* e = nullptr; std::strtoull(p, &e, 10); const uint64_t idc = std::strtoull(e, &e, 10);
+          if (!res.count(idc)) { size_t tabs = 0, q = a; while (q < b && tabs < 7) { if (ids_text_[q] == '\t') tabs++; q++; }
+            auto it = tabs == 7 ? by.find(ids_text_.substr(q, b - q)) : by.end(); if (it != by.end()) res.emplace(idc, vars_[it->second].id); } }
+        a = b + 1; } }
+    for (size_t k = 0; k < refused_.size(); k++) rf.emplace(refused_[k].id, k);
+    for (uint64_t id : ids) {
+      IdStatus s; s.id = id; const size_t ix = index_.find(id);
+      if (ix != IdIndex::none) { s.declared = true; s.bits = vars_[ix].bits; s.left = vars_[ix].left; s.right = vars_[ix].right; s.records = sp_.vars[ix].recs.size(); }
+      else { auto it = rf.find(id); if (it != rf.end()) { const Refusal& r = refused_[it->second]; s.refused = true; s.verdict = r.reason; s.bits = r.bits; s.left = r.left; s.right = r.right; } }
+      s.own_known = lo_.own_streams; s.own_stream = lo_.own_streams && std::binary_search(own_.begin(), own_.end(), id);
+      auto d = dpre_.find(id); if (d != dpre_.end()) { s.derived = true; s.derived_end = d->second; }
+      { auto it = res.find(id); const uint64_t sv = it != res.end() ? it->second : (s.declared ? id : 0); const size_t si = sv ? index_.find(sv) : IdIndex::none;
+        if (si != IdIndex::none && !sp_.vars[si].recs.empty()) { s.serving = sv; s.serving_records = sp_.vars[si].recs.size(); } }
+      if (check_streams && s.declared) {
+        std::string why; if (!check(id, why, err)) return false; s.checked = true; s.verdict = why;
+        const auto& recs = sp_.vars[ix].recs;
+        if (why.empty() && !recs.empty()) {
+          try { decode(vars_[ix], recs[0], [&](uint64_t t, const uint8_t*, size_t) { s.first_t = t; s.has_first = true; throw detail::Stop{}; }); }
+          catch (const detail::Stop&) {} catch (const std::exception& e) { err = e.what(); return false; }
+          s.late = s.has_first && s.first_t > sp_.tmin; }
+      }
+      out.push_back(std::move(s));
+    }
+    return true; }
+  // open_named: the port-link decision for each asked ID that is a port copy (one row per decoded link pair or decode
+  // refusal of that copy). source: the stored ID it reads when rule is "linked", else its owner or candidate (0: none);
+  // refusal: the text the converter gives the copy ("" when it has values: linked, or a stream of its own). false with
+  // err when this open did not decode the port links (every asked name and ID had a stream of its own, or links off).
+  // ids empty: every decision of this open (the whole decoded table).
+  struct PortLink { uint64_t copy = 0, source = 0; std::string rule, refusal; };
+  bool port_links(const std::vector<uint64_t>& ids, std::vector<PortLink>& out, std::string& err) const {
+    out.clear(); if (!links_decoded_) { err = "port links were not decoded in this open"; return false; }
+    std::unordered_set<uint64_t> want(ids.begin(), ids.end()); std::unordered_set<uint64_t> nix;
+    const bool all = ids.empty();
+    for (auto& r : refused_) if ((all || want.count(r.id)) && r.reason == "extended ID has no qualified value index") nix.insert(r.id);
+    for (auto& d : links_) if (all || want.count(d.copy)) {
+      PortLink p; p.copy = d.copy; p.source = d.source; p.rule = d.rule;
+      if (nix.count(d.copy)) { auto w = link_why_.find(d.copy); p.refusal = w != link_why_.end() ? w->second : "port copy: values not linked yet"; }
+      out.push_back(std::move(p)); }
+    return true; }
   const std::vector<Typed>& typed() const { return typed_; }
   // rows of typed()[k] with t in [t0, t1], preceded by the last row before t0 when there is no row at t0
   bool typed_changes(size_t k, uint64_t t0, uint64_t t1, const TypedChange& cb, std::string& err) const {
@@ -578,21 +975,61 @@ class File {
 
  private:
   File() = default;
-  int threads_ = 0; bool crc_ = true; LinkOptions lo_; std::vector<uint64_t> unref_;
+  int threads_ = 0; bool crc_ = true; LinkOptions lo_; std::vector<uint64_t> unref_, own_, derived_;
+  std::vector<std::string> named_;  // open_named: the asked names' scopes
+  std::vector<std::string> named_names_;  // open_named: the asked full names
+  std::vector<uint64_t> named_ids_;  // open_named: the asked value IDs (their scopes are planned too)
+  std::string ids_text_;  // open_named with IDs: FSIDS1 rows of every planned declaration (fplan --ids format)
+ public:
+  // open_named: asked name -> index into vars() (served names only)
+  std::unordered_map<std::string, size_t> named_ix_;
+ private:
   // (re)plan with the converter's options; ex = streams to exclude (id -> reason), as the converter's second attempt
-  bool plan(const std::map<uint64_t, std::string>& ex, std::string& err) {
+  // the links-off plan of the same asked scopes / IDs / names (as an open with LinkOptions::port_links = false plans them):
+  // its refusals go to S.ref (once per full name) and its stream IDs to S.ids
+  struct OffView { std::vector<Refusal> ref; std::unordered_set<uint64_t> ids; bool done = false; std::string err; };
+  bool plan_off(OffView& S, const std::vector<std::string>& scopes, const std::vector<uint64_t>& ids, const std::vector<std::string>& names, std::string& err) {
+    fplan::Options o = plan_opts({});
+    o.port_links = false; o.full_scope = false; o.force_log.clear(); o.links_off_view = false;
+    o.named_scopes = scopes; o.named_ids = ids; o.ids = false; o.named_names = names;
+    fplan::Result res; if (!fplan::build((const uint8_t*)map_, n_, o, res, err)) { err = "links-off plan: " + err; return false; }
+    Names& nt = res.names;
+    std::unordered_set<std::string> have; for (auto& r : S.ref) have.insert(r.full_name);
+    for (auto& r : res.refusals) { if (!have.insert(r.full_name).second) continue;
+      Refusal x; x.id = r.ident; x.full_name = r.full_name; x.reason = r.reason; x.scope = r.scope; x.name = r.name;
+      x.node = compact_ && r.names_node < nt.par.size() ? names_.node_of(nt.path(r.names_node)) : r.names_node;
+      x.bits = r.bits; x.left = r.left; x.right = r.right; x.is_string = r.is_string; x.nonbit = r.nonbit; x.stream = r.excluded; S.ref.push_back(std::move(x)); }
+    for (auto& v : res.sp.vars) S.ids.insert(v.id);
+    S.done = true; return true; }
+  fplan::Options plan_opts(const std::map<uint64_t, std::string>& ex) {
     fplan::Options o; o.allow_partial = true; o.threads = threads_; o.emit_text = false; o.emit_struct = true; o.typed = true;  // the converter's settings
     o.port_links = lo_.port_links; o.full_scope = lo_.port_links && lo_.full_scope; if (lo_.port_links) o.force_log = lo_.force_log;  // the wrapper's link switches (fsdb2wcz.sh plarg)
+    o.decl = false; o.assertions = false;  // (Result::decl and Result::assertions: no File call reads them)
+    o.keep_late = lo_.keep_late; o.carrier_streams = lo_.carrier_streams; o.derived_prefix = lo_.keep_derived; o.own_streams = lo_.own_streams;
     o.crc = crc_; o.index_willneed = !crc_;  // (the lazy open: no whole-file CRC; ask for the index blocks only)
+    o.link_decisions = !named_.empty() || !named_ids_.empty();  // open_named: port_links() answers per copy
+    o.links_off_view = o.link_decisions && lo_.port_links;  // open_named: link_views() and ids_text_off(), the links-off view from the same plan
+    o.named_empty_ok = o.link_decisions;  // open_named: asked names with no stream of their own give an empty plan, not a refusal
+    if (o.link_decisions) { if (!ncache_) ncache_ = std::make_shared<fplan::NamedCache>(); o.named_cache = ncache_; }  // (kept for plan_more)
     o.exclude_streams = ex;
+    o.named_scopes = named_;  // empty unless open_named
+    o.named_ids = named_ids_; o.ids = !named_ids_.empty(); o.named_names = named_names_;  // open_named with IDs: the planned declarations' id rows too
     if (compact_) { o.emit_names = true; o.refusal_scope_ids = true; }  // the names as the planner's table; refusal scopes as its nodes
+    return o;
+  }
+  bool plan(const std::map<uint64_t, std::string>& ex, std::string& err) {
+    fplan::Options o = plan_opts(ex);
     fplan::Result res; if (!fplan::build((const uint8_t*)map_, n_, o, res, err)) return false;
-    WinTab tab; Names& nt = res.names; if (!check_plan(res.sp, n_, err, &tab, compact_ ? &nt : nullptr)) return false;  // the converter refuses the whole file on these
-    sp_ = std::move(res.sp); label_ = res.summary_json; unref_ = detail::unref_of(res, 0);
+    WinTab tab; Names& nt = res.names; if (!check_plan(res.sp, n_, err, &tab, compact_ ? &nt : nullptr, o.named_empty_ok)) return false;  // the converter refuses the whole file on these
+    sp_ = std::move(res.sp); label_ = res.summary_json; unref_ = detail::unref_of(res, 0); own_ = std::move(res.own_streams); ids_text_ = std::move(res.ids); if (res.stored_streams) stored_ = res.stored_streams;
+    derived_.clear(); for (auto& d : res.derived) derived_.push_back(d.ident);
     refused_.clear(); vars_.clear(); index_.clear(); ends_.clear(); typed_.clear();
     { std::lock_guard<std::mutex> g(mu_); cache_.clear(); cached_ = 0; }
     for (auto& r : res.refusals) { Refusal x; x.id = r.ident; x.full_name = r.full_name; x.reason = r.reason; x.scope = r.scope; x.name = r.name; x.node = r.names_node;
       x.bits = r.bits; x.left = r.left; x.right = r.right; x.is_string = r.is_string; x.nonbit = r.nonbit; x.stream = r.excluded; refused_.push_back(std::move(x)); }
+    links_decoded_ = res.port_links.rfind("PORTLINKS decoded", 0) == 0; links_ = std::move(res.link_decisions); link_why_ = std::move(res.link_reason);
+    dpre_.clear(); for (auto& d : res.derived) dpre_[d.ident] = d.t;
+    lview_.clear(); for (auto& v : res.link_views) lview_.emplace(v.id, v); ids_off_ = std::move(res.ids_off);
     if (compact_) {  // the names are in the table check_plan built: one fixed-size Var per var, the heads released
       names_ = std::move(nt); vars_.reserve(sp_.vars.size()); index_.reserve(sp_.vars.size());
       for (size_t k = 0; k < sp_.vars.size(); k++) {
@@ -608,6 +1045,7 @@ class File {
     }
     ends_ = std::move(tab);  // (the sorted table check_plan built)
     const bool ok = parse_typed(res.typed, err);
+    off_[0] = OffView(); off_[1] = OffView(); carrier_tried_.clear();  // (a re-plan: the links-off carriers are planned again)
     return ok;
   }
   void* map_ = nullptr; size_t n_ = 0, cap_ = 0, cached_ = 0; bool compact_ = false; Names names_;
@@ -616,9 +1054,183 @@ class File {
   WinTab ends_;
   mutable std::mutex mu_; std::map<std::pair<bool, uint32_t>, std::shared_ptr<const std::vector<uint8_t>>> cache_;
   std::unordered_map<uint64_t, std::string> late_;  // id -> "" (checked, accepted) or the refusal reason
+  TreeCounts tree_counts_; ListingState listing_; std::vector<std::pair<size_t, std::string>> bad_;  // the default open (open_tree); bad_: (listing var, reason)
+  mutable std::mutex list_mu_; std::thread list_thr_, links_thr_; std::atomic<bool> list_stop_{false}; std::shared_ptr<File> list_file_; std::string path_;
+  uint64_t stored_ = 0;  // native IDs with a stream in the value index (every plan reads the index)
+  bool tree_mode_ = false, tree_planned_ = false; fplan::TreeInfo tree_; std::vector<std::vector<uint32_t>> kids_; std::vector<uint32_t> tops_;
+  std::unordered_map<std::string, std::vector<TreeDecl>> tree_decls_;  // full scope name -> its declarations (children, name_of)
+  std::unordered_map<std::string, size_t> typed_ix_; size_t typed_ix_n_ = SIZE_MAX;  // typed_of_ord: full name -> typed() index
+  std::map<std::pair<uint64_t, uint32_t>, std::string> ord_name_;     // plan_ords: (ord, sub) -> full name
+  TreeScope tree_scope(uint32_t i) const { TreeScope t; t.scope = i; t.parent = tree_.parent[i]; t.name = tree_.comp[i]; return t; }
+  std::string scope_full(uint32_t i) const { std::string s = tree_.comp[i]; while (tree_.parent[i] != UINT32_MAX) { i = tree_.parent[i]; s = tree_.comp[i] + "." + s; } return s; }
+  const std::vector<TreeDecl>* scope_decls_of(const std::string& sc, std::string& err) {
+    auto it = tree_decls_.find(sc); if (it != tree_decls_.end()) return &it->second;
+    std::vector<std::vector<fplan::ScopeDecl>> out;
+    if (!fplan::scope_decls((const uint8_t*)map_, n_, ncache_.get(), {sc}, out, err)) return nullptr;
+    std::vector<TreeDecl> v; v.reserve(out[0].size()); std::map<uint64_t, uint32_t> subs;
+    for (auto& x : out[0]) { TreeDecl t; t.ord = x.ord; t.sub = subs[x.ord]++; if (t.sub >= (1u << 21)) { err = "a record of this scope declares more names than the open's ids can address (2^21)"; return nullptr; } t.name = x.name; t.native_id = x.id; t.bits = x.bits; t.left = x.left; t.right = x.right; t.kind = x.kind; v.push_back(std::move(t)); }
+    return &tree_decls_.emplace(sc, std::move(v)).first->second; }
+  bool links_decoded_ = false; std::vector<fplan::Result::LinkDecision> links_; std::unordered_map<uint64_t, std::string> link_why_;  // port_links()
+  std::unordered_map<uint64_t, uint64_t> dpre_;  // id_status(): reader-computed stream id -> end T of its stored prefix
+  std::shared_ptr<fplan::NamedCache> ncache_;  // named open: the declaration skim and scope tree, reused by plan_more
   std::vector<Typed> typed_;
+  std::unordered_map<std::string, size_t> extra_ix_;  // plan_more append: a new name of an already planned ID -> its var
+  std::string last_more_, more_stats_;
+  std::unordered_map<uint64_t, fplan::Result::LinkView> lview_; std::string ids_off_;  // link_views(), ids_text_off()
+  OffView off_[2];  // refusals_off(): [0] the same names and IDs, [1] the IDs alone
   // FSTYPED1: "V kind nd nr", nd x "D depth <scope hex...> <leaf hex>", nr x "r t <hex>" (real: 16 hex digits, big-endian
   // binary64; string: text hex or "-"); the side file adds "E"
+  // plan_more's append: plan only the new scopes / IDs (the File's cached skim, scope tree and links), check that plan
+  // alone, then add its vars after the existing ones. Existing vars() indexes, names() slots and decoded blocks stay.
+  // -> 1 appended; 0 the plans do not merge (why: the caller re-plans the union); -1 a refusal of the file (err).
+  // Not safe beside reads on other threads (the tables grow).
+  // a named open with the links-off view: each asked ID that the links-off view reads from a stream this open has not
+  // planned (link_views(): off_values, the off stream not in vars()) gets that stream planned here as a by-ID carrier var,
+  // "$carrier_id_<ID>" in the scope of its declaration, so records(id) / changes(id) read it as an open with port links off
+  // of the IDs alone would. -> false with err only on a refusal of the file; a plan that does not merge leaves the IDs out.
+  bool add_off_carriers(std::string& err) {
+    if (!compact_ || !lo_.port_links || (getenv("SIGREAD_TEST_NO_OFF_CARRIERS") && *getenv("SIGREAD_TEST_NO_OFF_CARRIERS"))) return true;  // (tests: the red, the open before this rule)
+    std::vector<uint64_t> miss, ask; std::unordered_set<uint64_t> seen;  // miss: the streams to add; ask: the asked IDs reading them
+    for (uint64_t id : named_ids_) { uint64_t s = id; auto it = lview_.find(id);
+      if (it != lview_.end()) { if (!it->second.off_values) continue; s = it->second.off; } else continue;
+      if (index_.find(s) != IdIndex::none || !carrier_tried_.insert(id).second) continue;
+      ask.push_back(id); if (seen.insert(s).second) miss.push_back(s); }
+
+    carriers_last_ = 0; if (miss.empty()) return true;
+    fplan::Options o = plan_opts({});
+    o.port_links = false; o.full_scope = false; o.force_log.clear(); o.links_off_view = false; o.link_decisions = false;
+    o.named_scopes.clear(); o.named_names.clear(); o.named_ids = ask; o.ids = false; o.named_empty_ok = true;
+    if (!ncache_) ncache_ = std::make_shared<fplan::NamedCache>(); o.named_cache = ncache_;  // (the open's skim and scope tree)
+    fplan::Result res; if (!fplan::build((const uint8_t*)map_, n_, o, res, err)) { err = "links-off carriers: " + err; return false; }
+    WinTab tab; Names& nt = res.names; if (!check_plan(res.sp, n_, err, &tab, &nt, true)) { err = "links-off carriers: " + err; return false; }
+    const fplan::StructPlan& np = res.sp;
+    if (np.bus.size() != sp_.bus.size() || np.index_blk.size() != sp_.index_blk.size() || np.periods.size() != sp_.periods.size() || np.tmin != sp_.tmin || np.tmax != sp_.tmax) return true;
+    for (size_t i = 0; i < np.bus.size(); i++) if (np.bus[i].off != sp_.bus[i].off) return true;
+    for (size_t i = 0; i < np.periods.size(); i++) if (np.periods[i].begin != sp_.periods[i].begin) return true;
+    std::unordered_set<uint64_t> want(miss.begin(), miss.end()); std::vector<size_t> fresh;
+    for (size_t k = 0; k < np.vars.size(); k++) if (want.count(np.vars[k].id) && index_.find(np.vars[k].id) == IdIndex::none) { fresh.push_back(k); want.erase(np.vars[k].id); }
+    if (fresh.empty()) return true;
+    // a carrier name this open already holds (its var planned under another ID of the same stream): that var serves the ID
+    // when its records are the same; a new name is added for every other
+    std::vector<std::array<uint32_t, 2>> keys; std::vector<size_t> add; std::vector<std::pair<uint64_t, size_t>> alias;
+    auto var_of_slot = [&](uint32_t sl) { return size_t(std::upper_bound(names_.off.begin(), names_.off.end(), uint64_t(sl)) - names_.off.begin() - 1); };
+    for (size_t k : fresh) { const uint64_t sl = nt.off[k]; const uint32_t node = names_.node_of(nt.path(nt.node[sl])), leaf = names_.intern("$carrier_id_" + std::to_string(np.vars[k].id));
+      const uint32_t ks = names_.key_slot(node, leaf);
+      if (ks == UINT32_MAX) { keys.push_back({node, leaf}); add.push_back(k); continue; }
+      const size_t ix = var_of_slot(ks); const auto& a = sp_.vars[ix].recs; const auto& b = np.vars[k].recs; bool same = a.size() == b.size();
+      for (size_t j = 0; same && j < a.size(); j++) same = a[j].kind == b[j].kind && a[j].period == b[j].period && a[j].block == b[j].block && a[j].offset == b[j].offset && a[j].count == b[j].count;
+      if (same) alias.push_back({np.vars[k].id, ix}); }
+    fresh = add; for (auto& e : alias) index_.set(e.first, e.second);
+    if (fresh.empty()) { carriers_ += alias.size(); carriers_last_ = alias.size(); return true; }
+    std::vector<WinTab::W> wn = ends_.v; std::vector<fplan::PlanWindow> wadd;
+    for (auto& w : tab.v) { const WinTab::W* o0 = ends_.find(w.p, w.s); if (o0) { if (o0->e != w.e) return true; continue; } wn.push_back(w); wadd.push_back({w.p, w.s, w.e}); }
+    std::sort(wn.begin(), wn.end());
+    for (size_t i = 1; i < wn.size(); i++) if (wn[i].p == wn[i - 1].p && wn[i].s < wn[i - 1].e) return true;
+    ends_.v = std::move(wn); for (auto& w : wadd) sp_.windows.push_back(w);
+    for (size_t q = 0; q < fresh.size(); q++) {
+      auto& pv = res.sp.vars[fresh[q]]; const uint64_t s0 = nt.off[fresh[q]]; const size_t ix = vars_.size();
+      names_.add_key(keys[q][0], keys[q][1], uint32_t(names_.slots())); names_.slot(keys[q][0], keys[q][1], nt.left[s0], nt.right[s0], nt.bits[s0]);
+      names_.off.push_back(names_.slots());
+      Var v; v.id = pv.id; v.bits = nt.bits[s0]; v.left = nt.left[s0]; v.right = nt.right[s0];
+      index_.set(v.id, ix); vars_.push_back(std::move(v)); std::string().swap(pv.head); std::vector<std::string>().swap(pv.aliases);
+      sp_.vars.push_back(std::move(pv)); }
+    for (auto& d : res.derived) if (dpre_.emplace(d.ident, d.t).second) derived_.push_back(d.ident);
+    carriers_ += fresh.size() + alias.size(); carriers_last_ = fresh.size() + alias.size(); return true; }
+ public:
+  // add_off_carriers: carrier vars planned so far / by the last plan
+  size_t off_carriers() const { return carriers_; }
+ private:
+  size_t carriers_ = 0, carriers_last_ = 0; std::unordered_set<uint64_t> carrier_tried_;  // carrier_tried_: asked IDs whose links-off stream was planned once
+  int plan_append(const std::vector<std::string>& scopes, const std::vector<uint64_t>& ids, const std::vector<std::string>& names,
+                  std::string& err, std::string& why) {
+    fplan::Options o = plan_opts({});
+    o.named_scopes = scopes; o.named_ids = ids; o.ids = !named_ids_.empty(); o.named_names = names;
+    auto clk = [] { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); };
+    const double c0 = clk(); fplan::Result res; if (!fplan::build((const uint8_t*)map_, n_, o, res, err)) return -1;
+    const double c1 = clk(); WinTab tab; Names& nt = res.names; if (!check_plan(res.sp, n_, err, &tab, &nt, true)) return -1;
+    const double c2 = clk(); char sb[160];
+    const fplan::StructPlan& np = res.sp;
+    // the file tables the records point into are the same in every plan of this file
+    if (np.bus.size() != sp_.bus.size() || np.index_blk.size() != sp_.index_blk.size() || np.periods.size() != sp_.periods.size() ||
+        np.tmin != sp_.tmin || np.tmax != sp_.tmax) { why = "file tables differ"; return 0; }
+    for (size_t i = 0; i < np.bus.size(); i++) if (np.bus[i].off != sp_.bus[i].off) { why = "file tables differ"; return 0; }
+    for (size_t i = 0; i < np.periods.size(); i++) if (np.periods[i].begin != sp_.periods[i].begin) { why = "file tables differ"; return 0; }
+    // vars: a new ID is appended; an ID already planned must have the same records (its new names map to the old var)
+    std::vector<size_t> fresh; std::vector<std::pair<std::string, size_t>> extra; std::vector<std::pair<uint64_t, size_t>> more_ids;
+    auto var_of_slot = [&](uint32_t sl) { return size_t(std::upper_bound(names_.off.begin(), names_.off.end(), uint64_t(sl)) - names_.off.begin() - 1); };
+    for (size_t k = 0; k < np.vars.size(); k++) {
+      const auto& v = np.vars[k]; size_t ix = index_.find(v.id);
+      if (ix == IdIndex::none) {  // a stream already planned under another of its IDs: one of its names is a planned slot
+        for (uint64_t sl = nt.off[k]; sl < nt.off[k + 1] && ix == IdIndex::none; sl++) {
+          const uint32_t node = names_.node_of(nt.path(nt.node[sl])), leaf = names_.intern(nt.str[nt.leaf[sl]]), ks = names_.key_slot(node, leaf);
+          if (ks != UINT32_MAX) ix = var_of_slot(ks); }
+        if (ix == IdIndex::none) { fresh.push_back(k); continue; }
+        more_ids.push_back({v.id, ix}); }
+      const auto& a = sp_.vars[ix].recs; const auto& b = v.recs; bool same = a.size() == b.size();
+      for (size_t j = 0; same && j < a.size(); j++) same = a[j].kind == b[j].kind && a[j].period == b[j].period && a[j].block == b[j].block && a[j].offset == b[j].offset && a[j].count == b[j].count;
+      if (!same) { why = "an ID already planned has other records"; return 0; }
+      for (uint64_t sl = nt.off[k]; sl < nt.off[k + 1]; sl++) extra.push_back({nt.full(sl), ix});
+    }
+    // new names must not repeat a planned (scope, leaf); trie nodes and strings may be added here (unused ones are harmless)
+    std::vector<std::array<uint32_t, 2>> keys;
+    for (size_t k : fresh) for (uint64_t sl = nt.off[k]; sl < nt.off[k + 1]; sl++) {
+      const uint32_t node = names_.node_of(nt.path(nt.node[sl])), leaf = names_.intern(nt.str[nt.leaf[sl]]);
+      if (names_.has_key(node, leaf)) { why = "a new declaration repeats a planned name"; return 0; }
+      keys.push_back({node, leaf}); }
+    { std::set<std::pair<uint32_t, uint32_t>> u; for (auto& x : keys) if (!u.insert({x[0], x[1]}).second) { why = "a new declaration repeats a planned name"; return 0; } }
+    // windows: the union sorted, a repeated (period, start) must have the same end, and no overlap
+    std::vector<WinTab::W> wn = ends_.v; std::vector<fplan::PlanWindow> wadd;
+    for (auto& w : tab.v) { const WinTab::W* o0 = ends_.find(w.p, w.s); if (o0) { if (o0->e != w.e) { why = "a window end differs"; return 0; } continue; }
+      wn.push_back(w); wadd.push_back({w.p, w.s, w.e}); }
+    std::sort(wn.begin(), wn.end());
+    for (size_t i = 1; i < wn.size(); i++) if (wn[i].p == wn[i - 1].p && wn[i].s < wn[i - 1].e) { why = "windows overlap"; return 0; }
+    // commit
+    ends_.v = std::move(wn); for (auto& w : wadd) sp_.windows.push_back(w);
+    size_t q = 0;
+    for (size_t k : fresh) {
+      auto& pv = res.sp.vars[k]; const uint64_t s0 = nt.off[k]; const size_t ix = vars_.size();
+      for (uint64_t sl = s0; sl < nt.off[k + 1]; sl++, q++) { names_.add_key(keys[q][0], keys[q][1], uint32_t(names_.slots())); names_.slot(keys[q][0], keys[q][1], nt.left[sl], nt.right[sl], nt.bits[sl]); }
+      names_.off.push_back(names_.slots());
+      Var v; v.id = pv.id; v.bits = nt.bits[s0]; v.left = nt.left[s0]; v.right = nt.right[s0];
+      index_.set(v.id, ix); vars_.push_back(std::move(v)); std::string().swap(pv.head); std::vector<std::string>().swap(pv.aliases);
+      sp_.vars.push_back(std::move(pv));
+    }
+    for (auto& e : extra) extra_ix_.emplace(e.first, e.second);
+    for (auto& e : more_ids) index_.set(e.first, e.second);
+    { std::unordered_set<std::string> have; for (auto& r : refused_) have.insert(r.full_name);
+      for (auto& r : res.refusals) { if (have.count(r.full_name)) continue;
+        Refusal x; x.id = r.ident; x.full_name = r.full_name; x.reason = r.reason; x.scope = r.scope; x.name = r.name;
+        x.node = r.names_node < nt.par.size() ? names_.node_of(nt.path(r.names_node)) : r.names_node;
+        x.bits = r.bits; x.left = r.left; x.right = r.right; x.is_string = r.is_string; x.nonbit = r.nonbit; x.stream = r.excluded; refused_.push_back(std::move(x)); } }
+    { std::unordered_set<uint64_t> have; for (auto& d : links_) have.insert(d.copy);
+      for (auto& d : res.link_decisions) if (have.insert(d.copy).second) links_.push_back(d); }
+    for (auto& e : res.link_reason) link_why_.emplace(e.first, e.second);
+    links_decoded_ = links_decoded_ || res.port_links.rfind("PORTLINKS decoded", 0) == 0;
+    for (auto& d : res.derived) if (dpre_.emplace(d.ident, d.t).second) derived_.push_back(d.ident);
+    for (auto& v : res.link_views) lview_.emplace(v.id, v);
+    merge_rows(ids_off_, res.ids_off);
+    const double c3 = clk();
+    if (o.links_off_view) for (int q = 0; q < 2; q++) if (off_[q].done && (!q || !ids.empty())) {
+      std::string e2; if (!plan_off(off_[q], q ? std::vector<std::string>() : scopes, ids, q ? std::vector<std::string>() : names, e2)) { off_[q].err = e2; off_[q].done = false; } }
+    { std::vector<uint64_t> u; std::set_union(own_.begin(), own_.end(), res.own_streams.begin(), res.own_streams.end(), std::back_inserter(u)); own_ = std::move(u); }
+    { std::unordered_set<uint64_t> have(unref_.begin(), unref_.end()); for (auto id : detail::unref_of(res, 0)) if (have.insert(id).second) unref_.push_back(id); }
+    merge_rows(ids_text_, res.ids);
+    { std::set<std::pair<std::vector<std::string>, std::string>> have; for (auto& t : typed_) for (auto& n : t.names) have.insert(n);
+      const size_t t0 = typed_.size(); if (!parse_typed(res.typed, err)) return -1;
+      std::vector<Typed> keep(typed_.begin(), typed_.begin() + t0);
+      for (size_t i = t0; i < typed_.size(); i++) if (typed_[i].names.empty() || !have.count(typed_[i].names[0])) keep.push_back(std::move(typed_[i]));
+      typed_ = std::move(keep); }
+    snprintf(sb, sizeof sb, " | build %.3f check %.3f merge %.3f off %.3f", c1 - c0, c2 - c1, c3 - c2, clk() - c3); more_stats_ = res.stats + sb;
+    return 1;
+  }
+  // plan_more: FSIDS1 rows of an added plan, once per declaration (decl_index aside: each plan numbers its own)
+  static void merge_rows(std::string& to, std::string& add) {
+    if (add.empty()) return; if (to.empty()) { to = std::move(add); return; }
+    auto key = [](const std::string& ln) { const size_t c = ln.find('\t'); return ln.empty() || ln[0] == '#' || c == std::string::npos ? ln : ln.substr(c); };
+    std::unordered_set<std::string> have; size_t a = 0;
+    while (a < to.size()) { size_t b = to.find('\n', a); if (b == std::string::npos) b = to.size(); have.insert(key(to.substr(a, b - a))); a = b + 1; }
+    a = 0; while (a < add.size()) { size_t b = add.find('\n', a); if (b == std::string::npos) b = add.size();
+      std::string ln = add.substr(a, b - a); if (!ln.empty() && have.insert(key(ln)).second) { if (to.back() != '\n') to += '\n'; to += ln; to += '\n'; } a = b + 1; } }
   bool parse_typed(const std::string& tx, std::string& err) {
     if (tx.empty()) return true;
     std::vector<std::string> L; { size_t a = 0; while (a < tx.size()) { size_t b = tx.find('\n', a); if (b == std::string::npos) b = tx.size(); L.push_back(tx.substr(a, b - a)); a = b + 1; } }

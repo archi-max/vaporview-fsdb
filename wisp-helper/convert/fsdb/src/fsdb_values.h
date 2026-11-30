@@ -11,13 +11,21 @@
 #include <vector>
 // Value encodings this decoder reads, by our own codec names (the numbers are the on-disk codes):
 //   ENC_SCALAR   1-bit values with a clock-repeat form          ENC_DIRECT     direct value/unknown planes
-//   ENC_WORDS    value/unknown word pairs (ENC_WORDS_ALT reads the same way)
-//   ENC_WORDS_XOR  word pairs, each XOR the previous value (ENC_WORDS_XOR_ALT reads the same way)
+//   ENC_WORDS    word pairs per 32-bit chunk: unknown word, then value word (value word alone when the unknown-zero flag is set)
+//   ENC_WORDS_ALT  as ENC_WORDS with the pair in the other order: value word, then unknown word
+//   ENC_WORDS_XOR  ENC_WORDS pairs, each XOR the previous event's words (ENC_WORDS_XOR_ALT: ENC_WORDS_ALT pair order);
+//                with the unknown-zero flag the unknown word is omitted and taken as 0 before the XOR (prior unknown kept)
 //   ENC_PLANES   byte-packed value plane then unknown plane (unknown plane omitted when unchanged)
 //   ENC_PLANES_XOR  ENC_PLANES with each plane XOR the previous event's (zero at stream start)
 //   ENC_OBJECT   prefix byte of a class-object member stream: an ENC_DIRECT or ENC_WORDS header follows, and each event
 //                has one byte after its time delta, which must be 0
 // WCZ_FSDB_MUTANT_PLANES_ABSOLUTE: test-only red mutant (reads ENC_PLANES_XOR as absolute planes).
+// WCZ_FSDB_MUTANT_ALT_PAIR_ORDER: test-only red mutant (reads ENC_WORDS_ALT / ENC_WORDS_XOR_ALT pairs in ENC_WORDS order).
+#ifdef WCZ_FSDB_MUTANT_ALT_PAIR_ORDER
+#define WCZ_FSDB_ALT_PAIR_ORDER 0
+#else
+#define WCZ_FSDB_ALT_PAIR_ORDER 1
+#endif
 #ifdef WCZ_FSDB_MUTANT_PLANES_ABSOLUTE
 #define WCZ_FSDB_PLANES_XOR 0
 #else
@@ -128,7 +136,7 @@ ValueStats decode_values_reader(Reader& cursor,uint32_t bits,
  uint8_t kind=cursor.byte();
  const bool object=kind==ENC_OBJECT;
  if(object){kind=cursor.byte();require(kind==ENC_DIRECT||kind==ENC_WORDS,"unsupported object stream header");}
- // Encodings: see the codec list at the top of this file (ENC_WORDS_ALT reads as ENC_WORDS, ENC_WORDS_XOR_ALT as ENC_WORDS_XOR).
+ // Encodings: see the codec list at the top of this file (the _ALT word encodings differ only in the order of a full pair).
  require(codec_ok(kind),"unsupported stream header");
  if(kind==ENC_SCALAR)require(bits==1,"scalar VC width mismatch");
  else{require(cursor.byte()==0,"unsupported stream header flags");require(cursor.word()==bits,"stream header/declaration width mismatch");}
@@ -178,9 +186,10 @@ ValueStats decode_values_reader(Reader& cursor,uint32_t bits,
     emit_msb_plane(packed_v,bits,planes.data(),bytes);emit_msb_plane(packed_u,bits,planes.data()+bytes,bytes);
    }else{
     const unsigned pad=unsigned(words*32-bits);uint32_t prior_v=0,prior_u=0;
+    const bool alt_pair=WCZ_FSDB_ALT_PAIR_ORDER&&(kind==ENC_WORDS_ALT||kind==ENC_WORDS_XOR_ALT);
     for(size_t w=0;w<words;w++){
      uint32_t a,b;
-     if(flag&8){a=cursor.word();b=0;}else{b=cursor.word();a=cursor.word();}
+     if(flag&8){a=cursor.word();b=0;}else if(alt_pair){a=cursor.word();b=cursor.word();}else{b=cursor.word();a=cursor.word();}
      if(kind==ENC_WORDS_XOR||kind==ENC_WORDS_XOR_ALT){a^=previous_a[w];b^=previous_b[w];previous_a[w]=a;previous_b[w]=b;}
      uint32_t rv=reverse32(a^b),ru=reverse32(b);size_t offset=(words-1-w)*4,n=std::min(size_t(4),bytes-offset);
      store_word(planes.data()+offset,pad?(rv>>pad)|(prior_v<<(32-pad)):rv,n);

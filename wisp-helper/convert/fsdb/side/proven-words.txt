@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT
 # proven-words.txt (file-only route): instruction words with a proven meaning (each checked by name over at least 10 files, 0 DIFF),
 # plus three proven meanings (Q3 invert, ub9 reduction XOR, CONCAT_POS_pos literal-first). Any other word is refused by name.
+# Entries from 2026-11-28 on (ROOT, ROOT_O, ROOT_W, ROOT_CAT) are admitted on the by-name corpus result: 0 DIFF over every name that exercises the word on all referenced designs.
 COPY
 u95
 bsel
@@ -39,8 +40,9 @@ M_GT
 LOGOR
 SUBTRACT
 LIT
-TEMPLATE_BY_WIDTH
 OCONST
+PCONST
+PCONSTW
 M_GE
 M_LE
 SM_LT
@@ -52,6 +54,19 @@ SASHIFT_R
 RESOLVE
 RESOLVE_WOR
 RESOLVE_WAND
+Q2
 Q3
 ub9
 CONCAT_POS_pos
+# default since the defaults pass (2026-11-28): b86 on one bit with 0/1 inputs (XNOR), u81 and u94 (the admitted shapes)
+b86
+u81
+u94
+CONST_NZ
+# argument numbering after a counted constant in a concatenation (--arg-numbering)
+ARGNUM
+ROOT
+ROOT_O
+ROOT_W
+ROOT_CAT
+CASEZ_EQU

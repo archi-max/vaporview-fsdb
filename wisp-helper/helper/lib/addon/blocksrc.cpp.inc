@@ -121,7 +121,7 @@ template <class T> struct BigAlloc {
 };
 template <class T> using BigVec = std::vector<T, BigAlloc<T>>;
 
-struct SrcSig { uint8_t kind = kBits; uint32_t bits = 1, vlen = 1; bool fourState = false; uint64_t nNorm = 0, tLast = UINT64_MAX; };  // tLast: the last raw change's time (UINT64_MAX: unknown)
+struct SrcSig { uint8_t kind = kBits; uint32_t bits = 1, vlen = 1; bool fourState = false; uint64_t nNorm = 0, tLast = UINT64_MAX, rawRows = 0; };  // rawRows: the stored rows (an upper bound of nNorm; set where nNorm is kNormUnknown)  // tLast: the last raw change's time (UINT64_MAX: unknown)
 static std::string countError(uint64_t index, uint64_t stream) {
   return "corrupt file: the row's INDEX change count (" + std::to_string(index) + ") differs from its stream's (" + std::to_string(stream) + ")";
 }
@@ -135,6 +135,11 @@ struct SrcRows {
   size_t len(size_t i, uint32_t vlen) const { return vlen ? vlen : (size_t)(off[i + 1] - off[i]); }
 };
 static bool srcSig(int64_t id, SrcSig &g, std::string &err);
+// srcSig's count on this thread: false (reads) = a direct FSDB source may answer kNormUnknown before the signal's whole history
+// was read; true (sourceCount with exact) = the count, decoding the whole history if needed
+static thread_local bool t_srcExact = false;
+static void srcNoteCount(int64_t id, uint64_t n);
+static uint64_t srcTEnd();  // the last time any row can have (UINT64_MAX: not known)  // a whole read's normalized count (kept by a source that did not know it)
 static uint32_t srcNblk(int64_t id);
 static bool srcStillOk(int64_t id, std::string &err);  // after a block loop: the signal did not fail meanwhile
 static uint64_t srcBlockT0(int64_t id, uint32_t b);
@@ -216,6 +221,7 @@ static SigStore *srcFillWhole(int64_t id, std::string &err) {
   if (!srcStillOk(id, err)) return nullptr;
   SigStore *out = f.finish();
   if (g.nNorm != kNormUnknown && out->times.size() != g.nNorm) { err = countError(g.nNorm, out->times.size()); srcDelete(out); return nullptr; }
+  if (g.nNorm == kNormUnknown) srcNoteCount(id, out->times.size());
   return out;
 }
 
@@ -338,6 +344,7 @@ struct BitWindow {
     }
   }
   bool haveAt0Change = false;  // a normalized change at exactly t0 (counted in bucket 0)
+  size_t nAll = 0;  // every normalized change read (inside the window or not)
   void change(uint64_t t, const uint8_t *v) {  // a normalized change, in time order
     if (over) return;  // (refused: the caller answers the cap error)
     if (t <= t0) { memcpy(at0.data(), v, 2 * st); haveAt0 = true; }
@@ -357,6 +364,7 @@ struct BitWindow {
     if (same) return;
     memcpy(kept.data(), p, 2 * st);
     haveKept = true;
+    nAll++;
     change(pendT, p);
   }
   void raw(uint64_t t, const uint8_t *v) {  // a raw row (vlen bytes: val, then xz if four-state)
@@ -404,6 +412,13 @@ static bool srcWindowBits(int64_t id, const SrcSig &g, uint64_t t0, uint64_t t1,
   const bool whole = g.tLast != UINT64_MAX && t1 > t0 && t1 > g.tLast && (nb == 0 || t0 <= srcBlockT0(id, 0));
   if (whole && g.nNorm != kNormUnknown && w.count != g.nNorm) { err = countError(g.nNorm, w.count); return false; }
   o = w.answer(env);
+  // (a read from the first block's start to the dump's end went through every row: nAll is the count)
+  // (a direct source answers `total` for such a read whether or not it knew the count: another row of the same request may
+  // have read the stream whole first)
+  if (srcTEnd() != UINT64_MAX && (nb == 0 || t0 <= srcBlockT0(id, 0)) && (whole || t1 >= srcTEnd())) {
+    if (g.nNorm == kNormUnknown) srcNoteCount(id, w.nAll);
+    o.Set("total", Napi::Number::New(env, (double)(g.nNorm == kNormUnknown ? w.nAll : g.nNorm)));
+  }
   return true;
 }
 
@@ -626,11 +641,13 @@ Napi::Value searchScan(const Napi::CallbackInfo &info) {
   return out;
 }
 
-// sourceCount(ids[]) -> [{signalId, count, bits, xz, kind?} | {signalId, error}]: the normalized change
-// count the source knows without a fill (a container's signal table).
+// sourceCount(ids[], exact?) -> [{signalId, count | rows, bits, xz, kind?} | {signalId, error}]: the normalized change
+// count the source knows without a fill (a container's signal table). A direct FSDB source may not know it before the
+// signal's whole history was read: then `rows` (its stored rows) instead of `count`, unless exact (count decodes it).
 Napi::Value sourceCount(const Napi::CallbackInfo &info) {
   Napi::Env env = info.Env();
   if (!wargs::count(env, info, 1) || !wargs::arr(env, info[0])) return env.Undefined();
+  const bool exact = info.Length() > 1 && info[1].IsBoolean() && info[1].As<Napi::Boolean>().Value();
   const std::vector<int64_t> ids = argIds(info[0]);
   Napi::Array out = Napi::Array::New(env);
   for (uint32_t i = 0; i < ids.size(); i++) {
@@ -638,9 +655,11 @@ Napi::Value sourceCount(const Napi::CallbackInfo &info) {
     o.Set("signalId", Napi::Number::New(env, (double)ids[i]));
     std::string err;
     SrcSig g;
-    if (!srcSig(ids[i], g, err)) o.Set("error", Napi::String::New(env, err));
+    t_srcExact = exact; const bool ok = srcSig(ids[i], g, err); t_srcExact = false;
+    if (!ok) o.Set("error", Napi::String::New(env, err));
     else {
-      o.Set("count", Napi::Number::New(env, (double)g.nNorm));
+      if (g.nNorm != kNormUnknown) o.Set("count", Napi::Number::New(env, (double)g.nNorm));
+      else o.Set("rows", Napi::Number::New(env, (double)g.rawRows));  // (not known yet: the stored rows, for planning)
       o.Set("bits", Napi::Number::New(env, g.kind == kBits ? g.bits : 1));
       o.Set("xz", Napi::Boolean::New(env, g.fourState));  // (declared 4-state: may hold x or z)
       if (g.kind != kBits) o.Set("kind", Napi::String::New(env, kindName(g.kind)));

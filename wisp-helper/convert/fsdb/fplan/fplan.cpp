@@ -130,6 +130,23 @@ std::string u2s(uint64_t v) { std::string s; put(s, v); return s; }
 std::string i2s(int64_t v) { std::string s; puti(s, v); return s; }
 
 // ---------------------------------------------------------------- parallel helpers
+// Allocator for the large per-thread blocks of the declaration walk: a block of 1 MiB or more is its own anonymous map,
+// so it goes back to the system when freed. (From the heap, blocks freed on worker threads stay in their arenas: the
+// resident size after the walk grew by the whole record table.)
+template <class T> struct MapAlloc {
+  using value_type = T;
+  MapAlloc() = default;
+  template <class U> MapAlloc(const MapAlloc<U>&) {}
+  static constexpr size_t BIG = size_t(1) << 20;
+  T* allocate(size_t n) {
+    const size_t b = n * sizeof(T); if (b < BIG) return std::allocator<T>().allocate(n);
+    void* p = mmap(nullptr, b, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0); if (p == MAP_FAILED) throw std::bad_alloc();
+    return static_cast<T*>(p);
+  }
+  void deallocate(T* p, size_t n) { const size_t b = n * sizeof(T); if (b < BIG) std::allocator<T>().deallocate(p, n); else munmap(p, b); }
+  template <class U> bool operator==(const MapAlloc<U>&) const { return true; }
+  template <class U> bool operator!=(const MapAlloc<U>&) const { return false; }
+};
 template <class F> void pfor(size_t n, int T, size_t grain, F&& f) {  // f(i, tid); f must not throw
   if (!n) return;
   if (grain < 1) grain = 1;
@@ -185,6 +202,22 @@ Header read_header(const Raw& r) {
   uint64_t s = r.u(0x3c, 1) * 256;
   if (s != 1024) throw ParseError("only 1024-byte-header variant implemented");
   r.need(0, 4 * s);
+  // The file's completion status: one byte in the flush header at +0xc0 (physically 2*S + 0xc0, 0x8c0 for S = 1024):
+  // 0 finished, 1 interactive, 2 batch (both: the file was still being written, or the run was killed), 15 unknown.
+  // Checked here, before anything else reads the file, so that a zero alias pointer (parse_plain_aliases) is read as
+  // "no ordinary alias list" only in a finished file.
+  { const uint64_t at = 2 * s + 0xc0; const unsigned c = unsigned(r.u(at, 1)); char b[160];
+    if (c == 1 || c == 2) {
+      snprintf(b, sizeof b, "incomplete file: completion status %u (%s) at 0x%llx; the file was not finished (still being written, or the run was killed)",
+               c, c == 1 ? "interactive" : "batch", (unsigned long long)at);
+      throw ParseError(b);
+    }
+    if (c != 0) {
+      snprintf(b, sizeof b, "unknown file header: completion status %u%s at 0x%llx", c, c == 15 ? " (unknown)" : " (not a known value)",
+               (unsigned long long)at);
+      throw ParseError(b);
+    }
+  }
   h.section = s; h.bsh = r.u(0x2c, 4);
   const char* sp = (const char*)r.b + 0x4c; h.scale.assign(sp, strnlen(sp, 20));
   h.min_ticks = (r.u(2 * s, 4) << 32) | r.u(2 * s + 4, 4);
@@ -623,7 +656,7 @@ FRow frow_at(const FieldMap& F, std::string name, uint64_t fid, uint8_t f0, uint
 }
 
 // ---------------------------------------------------------------- declarations
-struct Sig { uint64_t id; int64_t bits, left, right, field_id; uint32_t scope; std::string name; bool pkg = false; uint32_t dir = 0; int32_t dtype = -1; const char* why = nullptr; uint8_t ctag = 0; uint64_t big = 0; int32_t en = -1; uint8_t vtag = 0, va0 = 0xff, va1 = 0xff; int64_t vfid = -1; };  // vtag/va0/va1/vfid: the record tag, its two attribute bytes and its field ID as read (--decl-codes listing only)  // en: Decl::enums index of a decoded enum (dtype 0), else -1  // dtype: -1 none, 0 a decoded enum (carried as a plain vector), -2 an undecoded datatype on a struct member (carried as a plain vector, as before), n > 0 refused (Decl::dtype_why[n - 1]), -3 a reference never resolved (refused)  // why: the reason of a pkg-style (id 0) refusal  // dir: tree directory that declares it (0 = the first)  // pkg: package-scope row, declared with no values
+struct Sig { uint64_t id; int64_t bits, left, right, field_id; uint32_t scope; std::string name; bool pkg = false; uint32_t dir = 0; int32_t dtype = -1; const char* why = nullptr; uint8_t ctag = 0; uint64_t big = 0; int32_t en = -1; uint8_t vtag = 0, va0 = 0xff, va1 = 0xff; int64_t vfid = -1; uint64_t aid = 0; uint64_t ord = UINT64_MAX; };  // ord: the declaring record's ordinal in file order (a name a scope record declares: records + scope record index; UINT64_MAX without a named cache)  // aid: an assertion's own value ID (Options::assertions; id stays 0)  // vtag/va0/va1/vfid: the record tag, its two attribute bytes and its field ID as read (--decl-codes listing only)  // en: Decl::enums index of a decoded enum (dtype 0), else -1  // dtype: -1 none, 0 a decoded enum (carried as a plain vector), -2 an undecoded datatype on a struct member (carried as a plain vector, as before), n > 0 refused (Decl::dtype_why[n - 1]), -3 a reference never resolved (refused)  // why: the reason of a pkg-style (id 0) refusal  // dir: tree directory that declares it (0 = the first)  // pkg: package-scope row, declared with no values
 struct ScopeTab {  // interned scope names (one id per full name) + recovered components (first record) + ambiguity
   // Names are interned by (parent name id, component) in scopeintern::Tab; a full name is built on demand (full()).
   // Two records whose components differ only in where a '.' splits them ("a.b" + "c" vs "a" + "b.c") name the same
@@ -647,6 +680,13 @@ struct ScopeTab {  // interned scope names (one id per full name) + recovered co
     croot.push_back(pid == scopeintern::ROOT ? uint8_t(class_root_comp(comp)) : croot[pid]);
   }
   std::string full(uint32_t id) const { return tab.full(id); }
+  // whether name id `id` is one of the full names in `want`: by the ids of those names when no name holds a '.' inside a
+  // component (one lookup per asked name, then an id compare), else by the full string (memo: the asked ids, filled once)
+  struct NamedIds { std::unordered_set<uint32_t> ids; bool by_id = false; size_t built_for = SIZE_MAX; };
+  bool named_has(const std::unordered_set<std::string>& want, uint32_t id, NamedIds& m) const {
+    if (m.built_for != first.size()) { m.ids.clear(); m.by_id = dotfull.empty(); m.built_for = first.size();
+      if (m.by_id) for (auto& w : want) { const uint32_t x = find_plain(w); if (x != scopeintern::NONE) m.ids.insert(x); } }
+    return m.by_id ? m.ids.count(id) > 0 : want.count(full(id)) > 0; }
   // id of an existing name equal to full string f whose components hold no '.', or NONE
   uint32_t find_plain(const std::string& f) const {
     uint32_t p = scopeintern::ROOT; size_t i = 0;
@@ -1119,6 +1159,8 @@ void native_vars_plain(const Raw& r, const Header& h, const FieldMap& f, Decl& d
 
 // extended scope stream: records with definition ids
 struct ExtScope { int64_t def; };  // -1 none
+struct ScopeSnap { std::vector<std::pair<uint64_t, uint32_t>> lk; };  // NamedCache::scopes[k] (lk: directory k's links sorted, filled by the first named pass)
+struct TreeSnap { ScopeTab tab; std::vector<ExtScope> srecs; std::unordered_map<uint64_t, uint32_t> links; std::unordered_set<uint32_t> pkg; std::vector<uint32_t> nlink; ScopeTab::Mark at; bool lent = false; };  // NamedCache::tree (nlink: links per scope record)
 void parse_scope_stream(const Bytes& raw, const DefMap& defs, ScopeTab& tab, std::vector<ExtScope>& recs, std::unordered_map<uint64_t, uint32_t>& links, bool multi_dir = false) {
   Cursor c(raw); ScopeGrammar G{c};
   static const uint8_t fe = 0xfe; c.expect(&fe, 1);
@@ -1195,8 +1237,29 @@ void parse_scope_stream(const Bytes& raw, const DefMap& defs, ScopeTab& tab, std
   }
 }
 
-struct VarRec { uint64_t off; uint8_t tag; uint64_t id; std::string name; uint64_t fid; uint8_t f0, f1; int64_t left, right, bits; int extra; int64_t row; int64_t dtype = -1; int32_t dt_st = -1; int32_t en = -1; };
-void ext_records(const Bytes& raw_in, bool ext, std::vector<VarRec>& out, bool first_dir = true) {
+struct VarRec { uint64_t rno = 0; uint64_t off; uint8_t tag; uint64_t id; std::string name; uint64_t fid; uint8_t f0, f1; int64_t left, right, bits; int extra; int64_t row; int64_t dtype = -1; int32_t dt_st = -1; int32_t en = -1; uint64_t aid = 0; };
+// A directory's variable records in blocks of BS (65536) records: every block but the last is full, so record i is
+// blk[i >> SH][i & (BS - 1)]. The parallel read below constructs and fills whole blocks on its threads (no serial pass that
+// constructs every record first).
+struct VarRows {
+  static constexpr size_t SH = 16, BS = size_t(1) << SH;
+  std::vector<std::vector<VarRec, MapAlloc<VarRec>>> blk; size_t n = 0;
+  size_t size() const { return n; }
+  VarRec& operator[](size_t i) { return blk[i >> SH][i & (BS - 1)]; }
+  const VarRec& operator[](size_t i) const { return blk[i >> SH][i & (BS - 1)]; }
+  void push_back(VarRec&& v) { if ((n >> SH) == blk.size()) blk.emplace_back(); blk[n >> SH].push_back(std::move(v)); n++; }
+  void clear() { blk.clear(); n = 0; }
+  struct It { VarRows* r; size_t i; VarRec& operator*() const { return (*r)[i]; } It& operator++() { ++i; return *this; } bool operator!=(const It& o) const { return i != o.i; } };
+  It begin() { return {this, 0}; }
+  It end() { return {this, n}; }
+};
+// keep (named open): the scope record ranges to build. With kid (asked value IDs), keep holds every scope's range and
+// chosen says which are asked; a range holding a record with an asked ID is chosen too. A scope asked by name is built
+// whole; a scope chosen only by ID keeps its first record, the asked records, their typed parents and same-name duplicates.
+void ext_records(const Bytes& raw_in, bool ext, VarRows& out, bool first_dir = true, const std::vector<std::pair<size_t, size_t>>* keep = nullptr,
+                 const std::unordered_set<uint64_t>* kid = nullptr, std::vector<char>* chosen = nullptr,
+                 const std::vector<uint32_t>* krec = nullptr, const std::function<uint64_t(uint64_t)>* kproj = nullptr,
+                 SkimCache* sc = nullptr, uint64_t* resumed = nullptr) {
   // TEST-ONLY hook FPLAN_TEST_VRAW_APPEND=<file>: the file's bytes (whole variable records) are inserted before the final
   // 0xff of the first directory's variable block, so a test can plant a record kind no fixture dump holds
   Bytes planted; const char* pf = first_dir ? FPLAN_TEST_ENV("FPLAN_TEST_VRAW_APPEND") : nullptr;
@@ -1217,8 +1280,24 @@ void ext_records(const Bytes& raw_in, bool ext, std::vector<VarRec>& out, bool f
   // State between records: cursor, last ID, field-def row, class field ID, ID-carry flags, records emitted. Large blocks are
   // read twice: a serial skim (same grammar and checks, names not copied) saves the state every CP records, then the
   // records between checkpoints are built in parallel (walk_threads()). Small blocks or one thread: one serial pass.
-  struct St { size_t i = 0; uint64_t last = 0; int64_t row = -1, cls_fid = -1; bool after_assert = false, seen = false, plant_assert = false; size_t cnt = 0; };
+  using St = SkimSt;
   const size_t CP = 65536;
+  SkimCache* scfill = nullptr;  // the first pass with a cache: the value ID range of each checkpoint segment, for a later pass
+  // named open (keep = sorted byte ranges of the asked scopes' records): a skim pass records the state at each range edge
+  std::vector<size_t> mpos; std::vector<St> mst; std::vector<char> mset; size_t mi = 0;
+  std::vector<size_t> kid_at;  // named open by ID: offsets of the records with an asked ID
+  const std::unordered_set<std::string_view>* dup_names = nullptr; std::vector<St> dup_st; std::mutex dup_mu;  // a skim saving the state at each record with one of these names
+  // per asked ID (sorted), the typed record with the highest ID in (previous asked ID, this ID]: its expanded members take later IDs
+  std::vector<uint64_t> kid_sorted; if (kid) { kid_sorted.assign(kid->begin(), kid->end()); std::sort(kid_sorted.begin(), kid_sorted.end()); }
+  std::vector<std::pair<uint64_t, size_t>> kid_typed(kid_sorted.size(), {0, SIZE_MAX});
+  std::unordered_set<uint64_t> kid_hit;
+  auto note = [&](uint64_t pid, size_t off, bool typed) {  // one record with a value ID, seen by the skim
+    if (kid->count(pid)) { kid_at.push_back(off); kid_hit.insert(pid); }
+    if (typed) { const size_t q = size_t(std::lower_bound(kid_sorted.begin(), kid_sorted.end(), pid) - kid_sorted.begin()); if (q < kid_sorted.size() && kid_typed[q].first <= pid) kid_typed[q] = {pid, off}; }
+  };
+  const size_t s0c = out.size();  // (the first record's count: checkpoint segments are counted from it)
+  const std::vector<uint64_t>* lkp_ = nullptr; size_t li_ = 0;  // the fill skim: the record ordinal at each scope link (SkimCache::link_cnt)
+  size_t cstride = CP;  // records between two saved skim states (the named cache keeps finer ones: SkimCache::STRIDE)
   auto run = [&](auto skim, St st, size_t cend, VarRec* dst, std::vector<St>* cps) -> St {
     constexpr bool SKIM = decltype(skim)::value;
     Cursor c(raw); c.i = st.i; uint64_t last = st.last; int64_t row = st.row, cls_fid = st.cls_fid; bool after_assert = st.after_assert, seen = st.seen, plant_assert = st.plant_assert; size_t cnt = st.cnt;
@@ -1232,10 +1311,14 @@ void ext_records(const Bytes& raw_in, bool ext, std::vector<VarRec>& out, bool f
       else { last = c.u(W[mode]); after_assert = false; }
       seen = true;
     };
-#define TXT(x) do { if constexpr (SKIM) { const void* z_ = memchr(c.b + c.i, 0, c.n - c.i); if (!z_) throw ParseError("unterminated name"); size_t e_ = size_t((const uint8_t*)z_ - c.b); check_utf8(c.b + c.i, e_ - c.i); c.i = e_ + 1; } else x = c.text(); } while (0)
-#define EMIT(x) do { if constexpr (!SKIM) dst[cnt - st.cnt] = std::move(x); cnt++; } while (0)
-    while (c.i < raw.size() && (SKIM || cnt < cend)) {
-      if constexpr (SKIM) if (cps && cnt - st.cnt == cps->size() * CP) cps->push_back({c.i, last, row, cls_fid, after_assert, seen, plant_assert, cnt});
+#define TXT(x) do { if constexpr (SKIM) { const void* z_ = memchr(c.b + c.i, 0, c.n - c.i); if (!z_) throw ParseError("unterminated name"); size_t e_ = size_t((const uint8_t*)z_ - c.b); check_utf8(c.b + c.i, e_ - c.i); if (dup_names && dup_names->count(std::string_view((const char*)c.b + c.i, e_ - c.i))) { std::lock_guard<std::mutex> g_(dup_mu); dup_st.push_back({offset, last, row, cls_fid, after_assert, seen, plant_assert, cnt}); } c.i = e_ + 1; } else x = c.text(); } while (0)
+#define EMIT(x) do { if constexpr (!SKIM) { x.rno = cnt - s0c; dst[cnt - st.cnt] = std::move(x); } else { if (lkp_) while (li_ < lkp_->size() && (*lkp_)[li_] <= x.off) scfill->link_cnt[li_++] = cnt - s0c; } \
+      if constexpr (SKIM) if (x.id && (kid || scfill)) { const uint64_t pj_ = kproj ? (*kproj)(x.id) : x.id; \
+      if (kid) note(pj_, x.off, x.tag != 4); if (scfill) { const size_t g_ = (cnt - s0c) / cstride; if (g_ >= scfill->lo.size()) { scfill->lo.resize(g_ + 1, UINT64_MAX); scfill->hi.resize(g_ + 1, 0); } \
+        scfill->lo[g_] = std::min(scfill->lo[g_], pj_); scfill->hi[g_] = std::max(scfill->hi[g_], pj_); } } cnt++; } while (0)
+    while (c.i < raw.size() && (SKIM ? (cend == 0 || c.i < cend) : cnt < cend)) {  // (a skim with cend: it stops at byte offset cend)
+      if constexpr (SKIM) if (cps && cnt - st.cnt == cps->size() * cstride) cps->push_back({c.i, last, row, cls_fid, after_assert, seen, plant_assert, cnt});
+      if constexpr (SKIM) while (mi < mpos.size() && c.i >= mpos[mi]) { mst[mi] = {c.i, last, row, cls_fid, after_assert, seen, plant_assert, cnt}; mset[mi] = 1; mi++; }
     if (cnt >= DECL_LIMIT && raw[c.i] != 255) throw ParseError("extended declaration count limit");
       size_t offset = c.i; uint64_t tag = c.u(1);
       if (tag == 0xff) { row = -1; continue; }
@@ -1280,13 +1363,14 @@ void ext_records(const Bytes& raw_in, bool ext, std::vector<VarRec>& out, bool f
         }
         // 0x36 / 0x38 / 0x3e: assertion records (a later tree directory of full-chip dumps), attributes 0x64 or 0x54: the name,
         // one bound byte, a value ID (4 bytes with 0x64, 2 bytes with 0x54: bits 4-5 give the ID width as for ordinary
-        // records), a 7-byte trailer (not decoded). Declared by name and refused (ASSERT_SKIP); the ID is not used.
+        // records), a 7-byte trailer (not decoded). Declared by name and refused (ASSERT_SKIP); the ID is kept as aid, read only
+        // with Options::assertions (assert_records.h).
         if (fc_arm("astag") && tag == 0x3e) tag = 0x3d;
         if (tag == 0x36 || tag == 0x38 || tag == 0x3e) {
           TXT(v.name); uint64_t m = c.u(1);
           if (fc_arm("asmask")) m = 0x65;
           if (m != 0x64 && m != 0x54) throw ParseError("assertion record attributes " + hx(m) + " at " + hx(offset));
-          c.u(1); c.u(m == 0x64 ? 4 : 2); c.u(4); c.u(2); c.u(1);
+          c.u(1); v.aid = c.u(m == 0x64 ? 4 : 2); c.u(4); c.u(2); c.u(1);
           v.id = 0; v.bits = 0; after_assert = true; EMIT(v); continue;
         }
         if (tag != 4) throw ParseError("unsupported extended variable tag " + hx(tag) + " at " + hx(offset) + "; parsed " + u2s(cnt) + " records");
@@ -1330,25 +1414,154 @@ void ext_records(const Bytes& raw_in, bool ext, std::vector<VarRec>& out, bool f
   };
   const St s0{c.i, 0, -1, -1, after_assert, seen, plant_assert, out.size()};
   const int WT = walk_threads();
-  if (WT <= 1 || raw.size() < (size_t(8) << 20)) {  // one serial pass
+  if (keep) {  // named open: skim every record (the implicit IDs carry from record to record), build only the kept ranges
+    // a later pass over the same bytes (sc filled by the first): no whole skim; the asked records come from sc->ids
+    const bool reuse = sc && sc->ok && sc->raw_size == raw.size() && !plant && raw.size() < (size_t(1) << 32);
+    St end;
+    if (!reuse) {
+      for (auto& kr : *keep) { mpos.push_back(kr.first); mpos.push_back(kr.second); }
+      std::sort(mpos.begin(), mpos.end()); mpos.erase(std::unique(mpos.begin(), mpos.end()), mpos.end());
+      mst.assign(mpos.size(), St{}); mset.assign(mpos.size(), 0);
+      const bool fill = sc && !plant && raw.size() < (size_t(1) << 32);
+      std::vector<St> cps; if (fill) { sc->lo.clear(); sc->hi.clear(); scfill = sc; cstride = SkimCache::STRIDE; if (!sc->link_offs.empty()) { sc->link_cnt.assign(sc->link_offs.size(), UINT64_MAX); lkp_ = &sc->link_offs; li_ = 0; } }
+      end = run(std::true_type(), s0, 0, nullptr, fill ? &cps : nullptr); scfill = nullptr; cstride = CP; lkp_ = nullptr;
+      if (fill) { sc->cps = std::move(cps); sc->end = end; sc->raw_size = raw.size(); sc->ok = true; }
+    } else {
+      end = sc->end;
+      if (kid) {  // the asked records: only the segments whose ID range holds an asked ID are skimmed (note() as in a whole skim)
+        const size_t G = sc->cps.size(); size_t segs = 0; std::vector<char> done(G, 0);
+        auto seg = [&](size_t g) { const size_t stop = g + 1 < G ? sc->cps[g + 1].i : 0; mi = mpos.size(); done[g] = 1;
+          const St x = run(std::true_type(), sc->cps[g], stop, nullptr, nullptr); segs++; if (resumed) *resumed += x.cnt - sc->cps[g].cnt; };
+        for (size_t g = 0; g < G; g++) {
+          const uint64_t lo = g < sc->lo.size() ? sc->lo[g] : UINT64_MAX, hi = g < sc->hi.size() ? sc->hi[g] : 0;
+          auto it = std::lower_bound(kid_sorted.begin(), kid_sorted.end(), lo); if (it == kid_sorted.end() || *it > hi) continue;
+          seg(g);
+        }
+        // an asked ID a that no record carries takes the typed record with the next lower ID. With b the greatest typed ID at or
+        // below a found so far, a closer one lies in (b, a], so only the segments whose ID range meets (b, a] can hold it:
+        // those are skimmed too (b grows with a, so the first such a at or above a segment's lowest ID decides)
+        std::vector<uint64_t> un_a, un_b; { std::pair<uint64_t, size_t> best{0, SIZE_MAX};
+          for (size_t q = 0; q < kid_sorted.size(); q++) { if (kid_typed[q].second != SIZE_MAX && kid_typed[q].first >= best.first) best = kid_typed[q];
+            if (!kid_hit.count(kid_sorted[q])) { un_a.push_back(kid_sorted[q]); un_b.push_back(best.second == SIZE_MAX ? 0 : best.first); } } }
+        if (!un_a.empty()) for (size_t g = 0; g < G; g++) { if (done[g]) continue;
+          const uint64_t lo = g < sc->lo.size() ? sc->lo[g] : UINT64_MAX, hi = g < sc->hi.size() ? sc->hi[g] : 0; if (lo > hi) continue;
+          const size_t q = size_t(std::lower_bound(un_a.begin(), un_a.end(), lo) - un_a.begin());
+          if (q < un_a.size() && un_b[q] < hi) seg(g); }
+        if (FPLAN_TEST_ENV("FPLAN_TEST_MEMBER_WHOLE")) {  // TEST-ONLY: the whole skim for an asked ID no record carries (the rule before)
+          bool all_hit = true; for (uint64_t id : kid_sorted) if (!kid_hit.count(id)) { all_hit = false; break; }
+          if (!all_hit) { kid_at.clear(); kid_hit.clear(); std::fill(kid_typed.begin(), kid_typed.end(), std::pair<uint64_t, size_t>{0, SIZE_MAX});
+            mi = mpos.size(); const St x = run(std::true_type(), s0, 0, nullptr, nullptr); if (resumed) *resumed += x.cnt - s0.cnt; } }
+      }
+    }
+    auto at = [&](size_t pos) -> St { size_t q = size_t(std::lower_bound(mpos.begin(), mpos.end(), pos) - mpos.begin()); return q < mpos.size() && mset[q] ? mst[q] : end; };
+    const std::vector<char> byname = chosen ? *chosen : std::vector<char>();  // ranges asked by scope name: built whole
+    if (kid && chosen && FPLAN_TEST_ENV("FPLAN_TEST_NAMED_IDS_OFF")) kid_at.clear();  // TEST-ONLY red: no scope is chosen by ID
+    if (kid && chosen) {  // an asked ID no record carries: a member of the typed record with the next lower ID (its scope is built)
+      std::pair<uint64_t, size_t> best{0, SIZE_MAX};  // prefix maximum over the buckets
+      for (size_t q = 0; q < kid_sorted.size(); q++) {
+        if (kid_typed[q].second != SIZE_MAX && kid_typed[q].first >= best.first) best = kid_typed[q];
+        if (!kid_hit.count(kid_sorted[q]) && best.second != SIZE_MAX) kid_at.push_back(best.second);
+      }
+    }
+    if (kid && chosen) for (size_t off : kid_at) {  // the range holding each asked-ID record (ranges are sorted, half-open)
+      size_t lo = 0, hi = keep->size();
+      while (lo < hi) { size_t m = (lo + hi) / 2; if ((*keep)[m].first <= off) lo = m + 1; else hi = m; }
+      if (lo && off < (*keep)[lo - 1].second) (*chosen)[lo - 1] = 1;
+    }
+    if (kid && chosen && krec) {  // a chosen scope is built whole: every range of its record (a scope may have several links)
+      std::unordered_set<uint32_t> cr; for (size_t q = 0; q < chosen->size(); q++) if ((*chosen)[q]) cr.insert((*krec)[q]);
+      for (size_t q = 0; q < chosen->size(); q++) if (cr.count((*krec)[q])) (*chosen)[q] = 1;
+    }
+    if (reuse) {  // the states at the edges of the ranges to build: resumed from the nearest saved state before each edge
+      size_t kq0 = 0; for (auto& kr : *keep) { const size_t q = kq0++; if (chosen && !(*chosen)[q]) continue; mpos.push_back(kr.first); mpos.push_back(kr.second); }
+      if (kid && chosen) mpos.insert(mpos.end(), kid_at.begin(), kid_at.end());  // a range chosen only by ID decodes just these records
+      std::sort(mpos.begin(), mpos.end()); mpos.erase(std::unique(mpos.begin(), mpos.end()), mpos.end());
+      mst.assign(mpos.size(), St{}); mset.assign(mpos.size(), 0); mi = mpos.size();  // (run() records no edge itself)
+      St cur{}; bool have = false;
+      for (size_t e = 0; e < mpos.size(); e++) {
+        const size_t pos = mpos[e]; if (pos >= raw.size()) continue;  // at() gives end
+        size_t k = size_t(std::upper_bound(sc->cps.begin(), sc->cps.end(), pos, [](size_t p, const St& x) { return p < x.i; }) - sc->cps.begin());
+        if (k == 0) throw ParseError("named open: no saved skim state before a scope");  // (cps[0] is the first record)
+        const St& cp = sc->cps[k - 1]; if (!have || cur.i < cp.i) { cur = cp; have = true; }
+        const size_t c0 = cur.cnt; St x = pos == cur.i ? cur : run(std::true_type(), cur, pos, nullptr, nullptr); if (resumed) *resumed += x.cnt - c0;  // (stop 0 means the end: a link at the start of a directory is the saved state itself)
+        if (x.i != pos) throw ParseError("named open: a scope link is not at a record start");
+        mst[e] = x; mset[e] = 1; cur = x;
+      }
+    }
+    // a range chosen only by ID keeps the records with an asked ID and the typed records whose members take one
+    std::unordered_set<size_t> kid_off; const bool id_only = kid && chosen;
+    if (id_only) kid_off.insert(kid_at.begin(), kid_at.end());
+    std::vector<size_t> kid_sorted_off; if (id_only) { kid_sorted_off = kid_at; std::sort(kid_sorted_off.begin(), kid_sorted_off.end()); kid_sorted_off.erase(std::unique(kid_sorted_off.begin(), kid_sorted_off.end()), kid_sorted_off.end()); }
+    std::vector<VarRec> tmp; size_t kq = 0;
+    for (auto& kr : *keep) {
+      const size_t q = kq++; if (chosen && !(*chosen)[q]) continue;
+      const St a = at(kr.first), b = at(kr.second); if (b.cnt <= a.cnt) continue;
+      const bool all = !id_only || byname[q];
+      if (!all && reuse && !FPLAN_TEST_ENV("FPLAN_TEST_IDONLY_WHOLE")) {  // TEST-ONLY env: every record of the range decoded (the rule before)
+        // only the first record (it carries the scope link) and the asked-ID records are decoded, from the states saved at
+        // them; a skim of the range then finds the other records with a kept name (a second declaration of the same name),
+        // decoded from the state the skim saves at each
+        std::vector<VarRec> one; bool ok = true;
+        auto dec1 = [&](const St& s) { VarRec r{}; run(std::false_type(), s, s.cnt + 1, &r, nullptr); one.push_back(std::move(r)); };
+        auto at1 = [&](size_t off) { const St s = at(off); if (s.i != off || s.cnt >= b.cnt) ok = false; else dec1(s); };
+        at1(kr.first);
+        for (auto it = std::lower_bound(kid_sorted_off.begin(), kid_sorted_off.end(), kr.first + 1); ok && it != kid_sorted_off.end() && *it < kr.second; ++it) at1(*it);
+        if (ok) {
+          std::unordered_set<std::string> kn; for (auto& r : one) if (!r.name.empty() && kid_off.count(r.off)) kn.insert(r.name);
+          if (!kn.empty()) {
+            std::unordered_set<std::string_view> kv(kn.begin(), kn.end()); std::unordered_set<size_t> have; for (auto& r : one) have.insert(r.off);
+            const auto* k0 = kid; kid = nullptr; dup_names = &kv; dup_st.clear(); mi = mpos.size();  // (no note(): the asked records are found)
+            // the skim runs in pieces from the saved states inside the range, in parallel (the names need no ID carried)
+            std::vector<St> from{a}; for (auto it = std::upper_bound(sc->cps.begin(), sc->cps.end(), a.i, [](size_t p, const St& x) { return p < x.i; });
+              it != sc->cps.end() && it->i < kr.second; ++it) from.push_back(*it);
+            std::vector<Err> perr(from.size());
+            pfor(from.size(), WT, 1, [&](size_t k, int) { perr[k] = capture([&] { run(std::true_type(), from[k], k + 1 < from.size() ? from[k + 1].i : kr.second, nullptr, nullptr); }); });
+            dup_names = nullptr; kid = k0; for (auto& e : perr) if (e) e.raise();
+            bool more = false; for (const St& s : dup_st) if (!have.count(s.i) && s.cnt < b.cnt) { dec1(s); more = true; }
+            if (more) std::sort(one.begin(), one.end(), [](const VarRec& x, const VarRec& y) { return x.off < y.off; });
+          }
+        }
+        if (ok) { for (auto& r : one) out.push_back(std::move(r)); continue; }
+      }
+      tmp.assign(b.cnt - a.cnt, VarRec{}); St x = run(std::false_type(), a, b.cnt, tmp.data(), nullptr);
+      const size_t nb = x.cnt - a.cnt;
+      // names of the kept records: a second declaration of the same name in the scope is kept too (the duplicate merge sees both)
+      std::unordered_set<std::string> kn;
+      if (!all) for (size_t k = 0; k < nb; k++) if (kid_off.count(tmp[k].off) && !tmp[k].name.empty()) kn.insert(tmp[k].name);
+      for (size_t k = 0; k < nb; k++) if (all || k == 0 || kid_off.count(tmp[k].off) || (!tmp[k].name.empty() && kn.count(tmp[k].name))) out.push_back(std::move(tmp[k]));  // the first record carries the scope link
+    }
+  } else
+  if (WT <= 1 || raw.size() < (size_t(1) << 20) || out.size() % VarRows::BS) {  // one serial pass
     std::vector<VarRec> tmp; St e = s0;
     for (;;) { tmp.assign(CP, VarRec{}); St x = run(std::false_type(), e, e.cnt + CP, tmp.data(), nullptr);
       for (size_t k = 0; k < x.cnt - e.cnt; k++) out.push_back(std::move(tmp[k]));
       if (x.cnt - e.cnt < CP) break; e = x; }
   } else {
+    // checkpoint k starts record s0.cnt + k * CP (CP == VarRows::BS, out holds whole blocks): its records are one block
+    static_assert(CP == VarRows::BS, "one checkpoint per record block");
     std::vector<St> cps; const St end = run(std::true_type(), s0, 0, nullptr, &cps);
-    const size_t base = out.size(); out.resize(base + (end.cnt - s0.cnt));
+    const size_t b0 = out.blk.size(); out.blk.resize(b0 + cps.size());
     std::vector<Err> perr(cps.size());
     pfor(cps.size(), WT, 1, [&](size_t k, int) {
       perr[k] = capture([&] {
         const size_t ce = k + 1 < cps.size() ? cps[k + 1].cnt : end.cnt;
-        run(std::false_type(), cps[k], ce, &out[base + (cps[k].cnt - s0.cnt)], nullptr);
+        auto& b = out.blk[b0 + k]; b.resize(ce - cps[k].cnt);
+        run(std::false_type(), cps[k], ce, b.data(), nullptr);
       });
     });
     for (auto& e : perr) if (e) e.raise();
+    while (out.blk.size() > b0 && out.blk.back().empty()) out.blk.pop_back();  // (a checkpoint at the end with no records)
+    out.n += end.cnt - s0.cnt;
   }
   if (raw.empty() || raw.back() != 255) throw ParseError("missing variable list terminator");
 }
+
+// Header guards. u32 at 0x28 is the checkpoint, the format compatibility revision: 89 is the
+// profile this reader implements. u8 at 0x3b is the block configuration: 11 is the one decoded. u8 at 0x372 is
+// mt_vc_ondemand, the VC object map mode: nonzero selects a per-object metadata map this reader does not read.
+std::string hdr_checkpoint_why(uint64_t v) { return "unsupported FSDB checkpoint profile: u32 at 0x28 is " + u2s(v) + " (expected 89)"; }
+std::string hdr_blkcfg_why(uint64_t v) { return "unsupported FSDB block configuration: u8 at 0x3b is " + u2s(v) + " (expected 11)"; }
+std::string hdr_vcmap_why(uint64_t v) { return "unsupported FSDB VC object map mode (mt_vc_ondemand): u8 at 0x372 is " + u2s(v) + " (expected 0)"; }
 
 // array aliases
 struct ArrayAliases {
@@ -1358,8 +1571,8 @@ struct ArrayAliases {
 };
 ArrayAliases parse_array_aliases(const Raw& r, const Header& h) {
   uint64_t section = h.section;
-  if (r.u(0x3b, 1) != 11) throw ParseError("array aliases: unsupported file configuration");
-  if (r.u(0x372, 1)) throw ParseError("multiple array-alias table layout unsupported");
+  if (r.u(0x3b, 1) != 11) throw ParseError("array aliases: " + hdr_blkcfg_why(r.u(0x3b, 1)));
+  if (r.u(0x372, 1)) throw ParseError(hdr_vcmap_why(r.u(0x372, 1)));
   uint64_t expected = r.u(2 * section + 0x180, 8);
   if (!expected || expected > DECL_LIMIT) throw ParseError("array-alias expansion flag count limit");
   uint64_t pointer = r.u(section + 0x140, 8);
@@ -1422,10 +1635,10 @@ bool project_plain_ids(const Raw& r, const Header& h, Decl& d) {
 
 std::unordered_map<uint64_t, uint64_t> parse_plain_aliases(const Raw& r, const Header& h) {
   uint64_t section = h.section;
-  if (r.u(0x3b, 1) != 11) throw ParseError("ordinary aliases: unsupported file configuration");
+  if (r.u(0x3b, 1) != 11) throw ParseError("ordinary aliases: " + hdr_blkcfg_why(r.u(0x3b, 1)));
   uint64_t p = r.u(section + 0xe8, 8);
   std::unordered_map<uint64_t, uint64_t> al;
-  if (!p) return al;
+  if (!p) return al;  // no ordinary alias list: read_header has refused a file whose completion status is not finished
   if (p < 4 * section) throw ParseError("ordinary alias header pointer");
   if (r.u(p, 4) != 0) throw ParseError("ordinary alias version");
   uint64_t count = r.u(p + 4, 4); p += 8;
@@ -1506,9 +1719,24 @@ static bool skippable_dir_reason(const std::string& m) {
   for (const char* q : kinds) if (m.compare(0, std::strlen(q), q) == 0) return true;
   return false;
 }
-void native_vars_ext(const Raw& r, const Header& h, const FieldMap& fields, const DefMap& defs, Decl& d, bool skip_dirs = false) {
+static void nvt(const char* what) {  // DEV trace (FPLAN_NV_TRACE): seconds since the last mark, to stderr
+  static const bool on = getenv("FPLAN_NV_TRACE") != nullptr; if (!on) return; static double last = 0; const double t = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); if (last) fprintf(stderr, "nv %s %.4f\n", what, t - last); last = t; }
+void native_vars_ext(const Raw& r, const Header& h, const FieldMap& fields, const DefMap& defs, Decl& d, bool skip_dirs = false, bool carrier_streams = false,
+                     const std::unordered_set<std::string>* named = nullptr, const std::unordered_set<uint64_t>* named_ids = nullptr,
+                     NamedCache* nc = nullptr) {
+  std::unordered_set<uint32_t> id_scopes;  // named open by ID: the scope records chosen because they hold an asked ID
+  // named open by ID: asked IDs are the planned (projected) IDs; a record's raw ID beyond the ordinary range is projected first
+  ArrayAliases kal; bool kal_ok = false;
+  nvt("ext_start");
+  if (named_ids || (named && nc)) {  // (a later pass of a named open: the table as first parsed)
+    if (nc && nc->kal) { kal = *static_cast<const ArrayAliases*>(nc->kal.get()); kal_ok = true; }
+    else { try { kal = parse_array_aliases(r, h); kal_ok = true; if (nc) nc->kal = std::make_shared<ArrayAliases>(kal); } catch (const std::exception&) {} } }
+  nvt("array_aliases");
+  const std::function<uint64_t(uint64_t)> kproj = [&](uint64_t id) -> uint64_t {
+    if (!kal_ok || id <= h.max_id_low) return id; try { return project_id(kal, id); } catch (const std::exception&) { return id; } };
   const bool dt_unset_mut = FPLAN_TEST_ENV("FPLAN_TEST_DT_DAMAGE") && std::string(FPLAN_TEST_ENV("FPLAN_TEST_DT_DAMAGE")) == "unset";  // test-only: no var datatype resolved
-  if (r.u(0x28, 4) != 89 || r.u(0x3b, 1) != 11) throw ParseError("extended metadata: unsupported file version or configuration");
+  if (r.u(0x28, 4) != 89) throw ParseError("extended metadata: " + hdr_checkpoint_why(r.u(0x28, 4)));
+  if (r.u(0x3b, 1) != 11) throw ParseError("extended metadata: " + hdr_blkcfg_why(r.u(0x3b, 1)));
   // every directory of the tree-directory sequence is one (scope, variable) fragment of the same grammar. Directory 0
   // is read as before. A later directory: its scope stream may root package definitions and ends with one empty
   // link byte when it has no prev link; its variable block (at most one, 64 KiB) has no leading 0xbf byte, names its first value ID
@@ -1523,9 +1751,15 @@ void native_vars_ext(const Raw& r, const Header& h, const FieldMap& fields, cons
   if (treedirs_mut == 1) sequence.resize(1);
   const bool multi_dir = sequence.size() > 1;
   std::vector<ExtScope> srecs; std::unordered_map<uint64_t, uint32_t> links;
-  std::vector<std::vector<VarRec>> frags; uint64_t vblocks = 0, intro = 0; size_t nrows = 0;
+  std::vector<VarRows> frags; uint64_t vblocks = 0, intro = 0; size_t nrows = 0;
   std::unordered_set<uint32_t> seqdir_pkg_recs;  // scope records rooted on a package definition by a later directory
   WalkTrace wt; wt.start();
+  // a later pass with the cache filled: the scope tree, records and links as the first pass left them after every
+  // directory (no scope stream decoded again); the links (and with NamedCache::lend the scope table) are moved in and
+  // back out (Back), else copied
+  TreeSnap* ts = nc && !skip_dirs && nc->tree ? static_cast<TreeSnap*>(nc->tree.get()) : nullptr;
+  struct Back { TreeSnap* t; std::unordered_map<uint64_t, uint32_t>& l; ~Back() { if (t) t->links = std::move(l); } } back{nullptr, links};
+  if (ts) { if (nc->lend && !ts->lent) { ts->at = ts->tab.mark(); d.scopes = std::move(ts->tab); ts->lent = true; } else d.scopes = ts->tab; srecs = ts->srecs; seqdir_pkg_recs = ts->pkg; links = std::move(ts->links); back.t = ts; }
   for (size_t k = 0; k < sequence.size(); k++) {
     const TreeDir& g = sequence[k].g;
     // datatype blocks: decoded by decode_datatypes. A var record that names a datatype (bit 7) is carried when it names a
@@ -1542,7 +1776,7 @@ void native_vars_ext(const Raw& r, const Header& h, const FieldMap& fields, cons
     std::unordered_map<uint64_t, uint32_t> fl; size_t s0 = srecs.size();
     // a later directory with no scope, variable or datatype block declares nothing (its ID count still counts below)
     const bool empty_dir = k > 0 && g.g[0].empty() && g.g[1].empty() && g.g[2].empty();
-    std::vector<VarRec> rows;
+    VarRows rows;
     // variable blocks of directory k -> rows: one path for the full read and for the by-directory skip branch (--allow-partial),
     // so the multi-block, size and datatype checks are the same on both
     auto read_var_blocks = [&]() {
@@ -1552,9 +1786,33 @@ void native_vars_ext(const Raw& r, const Header& h, const FieldMap& fields, cons
         for (size_t b = 0; b + 1 < g.g[1].size(); b++)
           if (dec(r.b + g.g[1][b].off, g.g[1][b].size, {1, 1}).size() != 65536) throw ParseError("later tree directory: variable block not 64 KiB");
       }
-      Bytes raw = join_decode(r, g.g[1]); plant_var_block(raw, k);
+      nvt("before_vraw"); Bytes raw;
+      if (nc && nc->vraw.size() > k && nc->vraw[k]) raw = *static_cast<const Bytes*>(nc->vraw[k].get());  // (a later pass: the bytes as first decoded)
+      else { raw = join_decode(r, g.g[1]); plant_var_block(raw, k);
       if (fc_arm("vtrunc") && k > 0 && raw.size() > 5) raw.resize(raw.size() - 5);
+        if (nc) { if (nc->vraw.size() <= k) nc->vraw.resize(k + 1); nc->vraw[k] = std::make_shared<Bytes>(raw); } }
+      nvt("vraw_decode");
       if (k > 0 && raw.size() > (uint64_t(g.g[1].size()) << 16)) throw ParseError("later tree directory: variable blocks over 64 KiB each");
+      std::vector<std::pair<size_t, size_t>> keep;
+      if (named) {  // the asked scopes' record ranges in this directory's variable bytes: from a scope's link to the next link
+        std::vector<std::pair<uint64_t, uint32_t>> lk_own; const std::vector<std::pair<uint64_t, uint32_t>>* lkp = &lk_own;
+        ScopeSnap* snp = nc && nc->scopes.size() > k && nc->scopes[k] ? static_cast<ScopeSnap*>(nc->scopes[k].get()) : nullptr;
+        if (snp && !snp->lk.empty()) lkp = &snp->lk;  // (a later pass: the links as first sorted)
+        else { lk_own.assign(fl.begin(), fl.end()); std::sort(lk_own.begin(), lk_own.end()); if (snp) { snp->lk = lk_own; } }
+        const std::vector<std::pair<uint64_t, uint32_t>>& lk = *lkp;
+        const uint64_t base = treedirs_mut != 2 ? (vblocks << 16) : 0;
+        std::vector<char> chosen; std::vector<uint32_t> krec; ScopeTab::NamedIds nmid;
+        for (size_t q = 0; q < lk.size(); q++) if (lk[q].first >= base) {
+          const bool asked = !named->empty() && d.scopes.named_has(*named, d.scopes.rnid[lk[q].second], nmid);
+          if (!asked && !named_ids) continue;
+          keep.push_back({size_t(lk[q].first - base), q + 1 < lk.size() && lk[q + 1].first >= base ? size_t(lk[q + 1].first - base) : SIZE_MAX});
+          chosen.push_back(asked); krec.push_back(lk[q].second);
+        }
+        SkimCache* sc = nullptr; if (nc) { if (nc->dir.size() <= k) nc->dir.resize(k + 1); sc = &nc->dir[k]; if (sc->ok) nc->reused++;
+          else { sc->link_offs.clear(); sc->link_scope.clear(); for (auto& l : lk) if (l.first >= base) { sc->link_offs.push_back(l.first - base); sc->link_scope.push_back(d.scopes.rnid[l.second]); } } }
+        nvt("keep_ranges"); ext_records(raw, r.u(0x100, 1) == 1, rows, k == 0, &keep, named_ids, named_ids ? &chosen : nullptr, &krec, named_ids || nc ? &kproj : nullptr, sc, nc ? &nc->resumed_records : nullptr); nvt("ext_records");
+        if (named_ids) for (size_t q = 0; q < chosen.size(); q++) if (chosen[q]) id_scopes.insert(krec[q]);
+      } else
       ext_records(raw, r.u(0x100, 1) == 1, rows, k == 0);
       for (auto& v : rows) if (v.dtype >= 0 && !dt_blocks) throw ParseError("var names an extended datatype but the tree directory has no datatype block");
       if (dt_blocks) {  // an enum (kind byte 0x08, then its 2-byte type number): the var is carried as its stored bit value (enum labels not carried)
@@ -1595,9 +1853,11 @@ void native_vars_ext(const Raw& r, const Header& h, const FieldMap& fields, cons
       vblocks += g.g[1].size();
     } else {
     wt.add("dir_pre");
-    if (empty_dir) d.empty_dir = true; else { Bytes sraw = join_decode(r, g.g[0]); wt.add("dir_scope_decode"); parse_scope_stream(sraw, defs, d.scopes, srecs, fl, k > 0); }
+    if (empty_dir) d.empty_dir = true;
+    else if (!ts) { Bytes sraw = join_decode(r, g.g[0]); wt.add("dir_scope_decode"); parse_scope_stream(sraw, defs, d.scopes, srecs, fl, k > 0);
+      if (nc) { if (nc->scopes.size() <= k) nc->scopes.resize(k + 1); if (!nc->scopes[k]) nc->scopes[k] = std::make_shared<ScopeSnap>(); } }
     wt.add("dir_scopes");
-    for (size_t q = s0; q < srecs.size(); q++)
+    if (!ts) for (size_t q = s0; q < srecs.size(); q++)
       if (srecs[q].def >= 0 && defs.at(uint64_t(srecs[q].def)).kind == 1) seqdir_pkg_recs.insert(uint32_t(q));
     if (!g.g[1].empty()) {
       read_var_blocks();
@@ -1612,13 +1872,18 @@ void native_vars_ext(const Raw& r, const Header& h, const FieldMap& fields, cons
         if ((v.tag == 4 || v.tag == 0xd5 || v.tag == 0xd8) && v.id <= h.max_id_low && v.id >= intro)
           throw ParseError("tree directory " + u2s(k) + " uses value ID " + u2s(v.id) + " before it is introduced (" + u2s(intro) + ")");
     }
-    if (links.empty()) links.swap(fl);  // first directory: its keys are already unique
+    if (ts) {}  // (the links are the first pass's)
+    else if (links.empty()) links.swap(fl);  // first directory: its keys are already unique
     else for (auto& kv : fl) { if (links.count(kv.first)) throw ParseError("duplicate scope variable link"); links[kv.first] = kv.second; }
     nrows += rows.size(); frags.push_back(std::move(rows));
   }
   wt.add("dir_vars_tail");
+  if (nc && !ts && !skip_dirs) { auto t = std::make_shared<TreeSnap>(); t->tab = d.scopes; t->srecs = srecs; t->links = links; t->pkg = seqdir_pkg_recs;
+    t->nlink.assign(d.scopes.rnid.size(), 0); for (auto& kv : links) if (kv.second < t->nlink.size()) t->nlink[kv.second]++; nc->tree = t; }
+  const std::vector<uint32_t>* nlink = nc && nc->tree && !skip_dirs ? &static_cast<TreeSnap*>(nc->tree.get())->nlink : nullptr;
+  if (nc && !nc->names) nc->names = std::make_shared<ScopeTab>(d.scopes);  // ord_scope: every directory's scopes
   // resolve_records
-  struct Item { int64_t bits, left, right, fid; std::string name; uint32_t scope_rec; bool listed; uint64_t id; uint32_t dir = 0; int32_t dtype = -1; const char* why = nullptr; uint8_t ctag = 0; uint64_t big = 0; int64_t bigk = -1; int32_t en = -1; uint8_t vtag = 0, va0 = 0xff, va1 = 0xff; int64_t vfid = -1; };
+  struct Item { int64_t bits, left, right, fid; std::string name; uint32_t scope_rec; bool listed; uint64_t id; uint32_t dir = 0; int32_t dtype = -1; const char* why = nullptr; uint8_t ctag = 0; uint64_t big = 0; int64_t bigk = -1; int32_t en = -1; uint8_t vtag = 0, va0 = 0xff, va1 = 0xff; int64_t vfid = -1; uint64_t aid = 0; uint64_t ord = UINT64_MAX; };
   // (records become declarations directly, per chunk below)
   const uint64_t fbound = frow_bound();
   // Records resolve in parallel chunks (walk_threads()). Per record the scope is the last scope link at or before it in its
@@ -1627,7 +1892,7 @@ void native_vars_ext(const Raw& r, const Header& h, const FieldMap& fields, cons
   // (scope record, row), the first in record order.
   bool needs = false;
   for (auto& rows : frags) for (auto& v : rows) if (v.id > h.max_id_low) { needs = true; break; }
-  ArrayAliases al; if (needs) al = parse_array_aliases(r, h);
+  ArrayAliases al; if (needs) { if (kal_ok) al = kal; else al = parse_array_aliases(r, h); }
   wt.add("aliases");
   d.sig.reserve(d.sig.size() + nrows);
   // class types: one row per member row index, in record order. An unpacked member gives one row per element (name[k]);
@@ -1646,41 +1911,51 @@ void native_vars_ext(const Raw& r, const Header& h, const FieldMap& fields, cons
     if (!er) cls_rows.emplace(kv.first, std::move(t));
   }
   const int WT = walk_threads(); uint64_t nhit = 0; uint32_t fragno = 0;
+  // named open: only the records of the asked scopes become declarations
+  std::vector<char> want_rec; if (named) { want_rec.assign(d.scopes.rnid.size(), 0); ScopeTab::NamedIds nmid; for (size_t q = 0; q < want_rec.size(); q++) want_rec[q] = d.scopes.named_has(*named, d.scopes.rnid[q], nmid) || id_scopes.count(uint32_t(q)) ? 1 : 0; }
   std::set<std::pair<int64_t, int64_t>> big_seen;  // (scope record, field-def row) already refused as over the row bound
   for (auto& rows : frags) {
   const uint32_t dirno = fragno++; const size_t nr = rows.size();
+  const uint64_t ord_base = [&] { uint64_t b = 0; if (nc) for (size_t j = 0; j < dirno && j < nc->dir.size(); j++) b += nc->dir[j].end.cnt; return b; }();  // records of the earlier directories
   std::vector<int64_t> sc(nr, -1);
   pfor(nr, WT, 4096, [&](size_t i, int) { auto it = links.find(rows[i].off); if (it != links.end()) sc[i] = int64_t(it->second); });
   { int64_t cur = -1; for (size_t i = 0; i < nr; i++) { if (sc[i] >= 0) { cur = sc[i]; nhit++; } else sc[i] = cur; } }
   const size_t CH = 65536, nch = (nr + CH - 1) / CH;
-  struct Part { size_t n = 0; std::vector<CarrierRow> car; std::vector<std::array<int64_t, 3>> big; /* (index in sig, scope record, row) */ uint64_t not_listed = 0, n_tree = 0; };
+  // each chunk builds its declarations in its own vector (out); the chunks are joined in record order below (no
+  // placeholder declaration per record: most records do not become one)
+  struct Part { size_t n = 0; std::vector<Sig, MapAlloc<Sig>> out; std::vector<CarrierRow> car; std::vector<std::array<int64_t, 3>> big; /* (index in out, scope record, row) */ uint64_t not_listed = 0, n_tree = 0; };
   std::vector<Part> part(nch); std::vector<Err> perr(nch);
-  const size_t base = d.sig.size(); d.sig.resize(base + nr);  // chunk ci writes from base + ci * CH; compacted in order below
+  const size_t base = d.sig.size();
   pfor(nch, WT, 1, [&](size_t ci, int) {
     std::unordered_map<uint64_t, std::vector<uint64_t>> expanded;  // definition -> prefix counts
-    Part& P = part[ci]; const size_t e0 = ci * CH, e1 = std::min(nr, e0 + CH); Sig* const out = &d.sig[base + e0];
+    Part& P = part[ci]; const size_t e0 = ci * CH, e1 = std::min(nr, e0 + CH); P.out.reserve(e1 - e0);
     // item -> declaration (or a not-listed carrier row), in record order
     auto emit = [&](Item&& it) {
       if (!it.listed) { P.not_listed++;
         if (carrier_rows) P.car.push_back({it.id, needs ? project_id(al, it.id) : it.id, it.bits, it.left, it.right, it.fid, it.dir, d.scopes.full(d.scopes.rnid[it.scope_rec]), it.name});
-        return; }
-      Sig s; s.id = it.why ? 0 : needs ? project_id(al, it.id) : it.id; s.dir = it.dir; s.dtype = it.dtype; s.en = it.en; s.why = it.why; s.pkg = it.why != nullptr;
-      s.bits = it.bits; s.left = it.left; s.right = it.right; s.field_id = it.fid; s.scope = d.scopes.rnid[it.scope_rec]; s.ctag = it.ctag; s.vtag = it.vtag; s.va0 = it.va0; s.va1 = it.va1; s.vfid = it.vfid;
+        // carrier_streams (library only, Options::carrier_streams): the not-listed item is planned as a stream under an
+        // internal name ($carrier_id_<ID>, in its own scope) so a reader of that open can read its rows by ID. Never set by
+        // the converter's own plan: the converted file declares nothing new.
+        if (!carrier_streams || !it.id || it.bits <= 0 || it.why || it.big) return;
+        it.name = "$carrier_id_" + u2s(needs ? project_id(al, it.id) : it.id); it.listed = true; }
+      Sig s; s.id = it.why ? 0 : needs ? project_id(al, it.id) : it.id; s.dir = it.dir; s.dtype = it.dtype; s.en = it.en; s.why = it.why; s.pkg = it.why != nullptr; s.aid = it.aid;
+      s.bits = it.bits; s.left = it.left; s.right = it.right; s.field_id = it.fid; s.scope = d.scopes.rnid[it.scope_rec]; s.ctag = it.ctag; s.vtag = it.vtag; s.va0 = it.va0; s.va1 = it.va1; s.vfid = it.vfid; s.ord = it.ord;
       if (it.big) { s.big = it.big; s.pkg = true; s.id = 0; }  // declared with no value ID, refused (big_reason)
       s.name = std::move(it.name);
       if (s.bits > 1) s.name += "[" + i2s(s.left) + ":" + i2s(s.right) + "]";
       if (it.bigk >= 0) P.big.push_back({int64_t(P.n), int64_t(it.scope_rec), it.bigk});  // counted once kept (below)
       else if (s.field_id != CLASS_FID && !under_class_root(d, s)) P.n_tree++;
-      out[P.n++] = std::move(s);
+      P.out.push_back(std::move(s)); P.n++;
     };
     perr[ci] = capture([&] {
     for (size_t ri = e0; ri < e1; ri++) {
     VarRec& v = rows[ri]; const int64_t scope = sc[ri];
     if (v.tag == 0xd3) continue;  // class-object group opener: declares nothing
     if (scope < 0) throw ParseError("extended variable before scope link");
-    Item item; item.scope_rec = uint32_t(scope); item.id = v.id; item.dir = dirno; item.vtag = v.tag;
+    if (named && !want_rec[size_t(scope)]) continue;
+    Item item; item.scope_rec = uint32_t(scope); item.id = v.id; item.dir = dirno; item.vtag = v.tag; item.ord = ord_base + v.rno;
       if (v.tag == 0x36 || v.tag == 0x38 || v.tag == 0x3e) {  // assertion records: declared by name, refused (ASSERT_SKIP)
-        item.fid = -1; item.bits = 0; item.left = 0; item.right = 0; item.listed = true; item.name = std::move(v.name); item.why = ASSERT_SKIP;
+        item.fid = -1; item.bits = 0; item.left = 0; item.right = 0; item.listed = true; item.name = std::move(v.name); item.why = ASSERT_SKIP; item.aid = v.aid;
         emit(std::move(item)); continue;
       }
       if (v.tag == 0x3f || v.tag == 0xda || v.tag == 0xd9) {  // class-object records: declared by name, refused (CLASS_SKIP)
@@ -1747,13 +2022,15 @@ void native_vars_ext(const Raw& r, const Header& h, const FieldMap& fields, cons
   // a row over the bound is declared once per (scope record, row): the first in record order; later copies dropped
   std::vector<std::vector<uint8_t>> drop(nch);
   for (size_t ci = 0; ci < nch; ci++) for (auto& b3 : part[ci].big) {
-    const size_t k = size_t(b3[0]); const Sig& g = d.sig[base + ci * CH + k];
+    const size_t k = size_t(b3[0]); const Sig& g = part[ci].out[k];
     if (!big_seen.insert({b3[1], b3[2]}).second) { if (drop[ci].empty()) drop[ci].assign(part[ci].n, 0); drop[ci][k] = 1; }
     else if (g.field_id != CLASS_FID && !under_class_root(d, g)) part[ci].n_tree++; }
-  size_t o = base;  // compact in record order (left to right: a target never passes its source)
-  for (size_t ci = 0; ci < nch; ci++) { Sig* src = &d.sig[base + ci * CH];
-    for (size_t k = 0; k < part[ci].n; k++) if (drop[ci].empty() || !drop[ci][k]) { if (o != base + ci * CH + k) d.sig[o] = std::move(src[k]); o++; } }
-  d.sig.resize(o);
+  { size_t kept = 0; for (auto& P : part) kept += P.n; d.sig.reserve(base + kept); }
+  const bool join_red = FPLAN_TEST_ENV("FPLAN_TEST_MT_REVERSE") != nullptr;  // TEST-ONLY red: the chunks joined last first
+  for (size_t cj = 0; cj < nch; cj++) { const size_t ci = join_red ? nch - 1 - cj : cj; auto& src = part[ci].out;  // joined in record order
+    for (size_t k = 0; k < part[ci].n; k++) if (drop[ci].empty() || !drop[ci][k]) d.sig.push_back(std::move(src[k]));
+    std::vector<Sig, MapAlloc<Sig>>().swap(src); }
+  const size_t o = d.sig.size();
   // class instances become scopes (<class>@<n> under the class scope). Each member row that follows its instance in the
   // same class scope moves under it, along its member path (each "super." step is a scope).
   if (!FPLAN_TEST_ENV("FPLAN_TEST_CLASS_FLAT")) {  // TEST-ONLY mutant: members left under the class scope
@@ -1773,8 +2050,11 @@ void native_vars_ext(const Raw& r, const Header& h, const FieldMap& fields, cons
   }
   for (auto& P : part) { d.not_listed += P.not_listed; d.n_tree += P.n_tree; if (carrier_rows) for (auto& c : P.car) carrier_rows->push_back(std::move(c)); }
   }
-  if (nhit != links.size()) throw ParseError("scope variable link did not point at record boundary");
-  std::vector<std::vector<VarRec>>().swap(frags);
+  size_t nlinks = links.size();
+  if (named) { nlinks = 0; if (nlink && nlink->size() == want_rec.size()) { for (size_t q = 0; q < want_rec.size(); q++) if (want_rec[q]) nlinks += (*nlink)[q]; }
+    else for (auto& kv : links) if (want_rec[kv.second]) nlinks++; }  // named open: only the asked scopes' links are read
+  if (nhit != nlinks) throw ParseError("scope variable link did not point at record boundary");
+  std::vector<VarRows>().swap(frags);
   wt.add("resolve_build");
   // Package scopes (UVM benches with packages dumped): each package is a package field definition in the field stream. Its rows
   // (and the rows of its function/task children) become root-level "<pkg>.<name>" declarations. Their value IDs are not
@@ -1788,20 +2068,22 @@ void native_vars_ext(const Raw& r, const Header& h, const FieldMap& fields, cons
     // a package rooted by a multi_dir tree directory is declared there, with its own value IDs: its field-def rows are not emitted again
     std::unordered_set<uint64_t> seqdir_pkg;
     for (uint32_t q : seqdir_pkg_recs) seqdir_pkg.insert(uint64_t(srecs[q].def));
-    auto add_rows = [&](const FieldDef& D, uint32_t rec, bool later_dir_pkg) {
+    // a name a scope record declares takes ord = (records of the file) + its scope record's index: after every variable record
+  const uint64_t srec_ord0 = [&] { uint64_t b = 0; if (nc) for (auto& k : nc->dir) if (k.ok) b += k.end.cnt; return b; }();
+  auto add_rows = [&](const FieldDef& D, uint32_t rec, bool later_dir_pkg) {
       if (later_dir_pkg) return;
       for (auto& e : D.rows) {
         uint64_t c = 0; Err er = capture([&] { c = frow_count(fields, e.fid, e.f0, e.f1, 0, FROW_COUNT_ONLY); });
         if (er) continue;
         if (frow_over(c, fbound)) {  // a package row over the row bound: declared once by name, refused with its element count
-          Sig s; s.id = 0; s.bits = 0; s.left = 0; s.right = 0; s.field_id = -1; s.scope = d.scopes.rnid[rec]; s.pkg = true; s.big = c;
+          Sig s; s.id = 0; s.bits = 0; s.left = 0; s.right = 0; s.field_id = -1; s.scope = d.scopes.rnid[rec]; s.pkg = true; s.big = c; if (nc) s.ord = srec_ord0 + rec;
           s.name = e.name; d.sig.push_back(std::move(s)); continue;
         }
         for (uint64_t j = 0; j < c; j++) {
           FRow fr; Err e2 = capture([&] { fr = frow_at(fields, e.name, e.fid, e.f0, e.f1, 0, j); });
           if (e2) continue;
           if (pkg_mut == 1 && fr.bits > 1) { fr.bits++; fr.left++; }  // TEST-ONLY mutant (FPLAN_TEST_PKG_MUT=width): package row width off by one
-          Sig s; s.id = 0; s.bits = fr.bits; s.left = fr.left; s.right = fr.right; s.field_id = fr.fid; s.scope = d.scopes.rnid[rec]; s.pkg = true;
+          Sig s; s.id = 0; s.bits = fr.bits; s.left = fr.left; s.right = fr.right; s.field_id = fr.fid; s.scope = d.scopes.rnid[rec]; s.pkg = true; if (nc) s.ord = srec_ord0 + rec;
           s.name = std::move(fr.name);
           if (s.bits > 1) s.name += "[" + i2s(s.left) + ":" + i2s(s.right) + "]";
           d.sig.push_back(std::move(s));
@@ -1826,7 +2108,8 @@ void native_vars_ext(const Raw& r, const Header& h, const FieldMap& fields, cons
   }
   wt.add("sig_build_pkg");
   d.fdefs = true;
-  d.plain = parse_plain_aliases(r, h);
+  if (nc && nc->plain) d.plain = *static_cast<const std::unordered_map<uint64_t, uint64_t>*>(nc->plain.get());  // (a later pass: the map as first parsed)
+  else { d.plain = parse_plain_aliases(r, h); if (nc) nc->plain = std::make_shared<std::unordered_map<uint64_t, uint64_t>>(d.plain); }
   wt.add("plain_aliases"); wt.print(sequence.size());
 }
 
@@ -1904,30 +2187,41 @@ void trans_records(const Raw& r, Decl& d) {
   for (auto& x : out) { Sig s; s.id = x.id; s.bits = 0; s.left = 0; s.right = 0; s.field_id = CLASS_FID; s.scope = d.scopes.rnid[rec[size_t(x.scope)]]; s.name = x.name; s.ctag = 0x26; d.sig.push_back(std::move(s)); }
 }
 
-Decl native_vars(const Raw& r, bool skip_dirs) {
-  Header h = read_header(r);
-  if (r.b[0x3b] != 11) throw ParseError("unsupported file configuration");
-  FieldMap fields; DefMap defs;
-  parse_fields(read_field_stream(r), fields, defs);
-  Decl d;
+Decl native_vars(const Raw& r, bool skip_dirs, bool carrier_streams = false, const std::unordered_set<std::string>* named = nullptr,
+                 const std::unordered_set<uint64_t>* named_ids = nullptr, NamedCache* nc = nullptr) {
+  nvt("nv_start"); Header h = read_header(r);
+  if (r.b[0x3b] != 11) throw ParseError(hdr_blkcfg_why(r.b[0x3b]));
+  // a later pass of a named open: the field stream as first parsed, and the per-field maps built from it
+  struct FieldsSnap { FieldMap fields; DefMap defs; Decl d; };
+  std::shared_ptr<FieldsSnap> fsn;
+  if (nc && nc->fields) fsn = std::static_pointer_cast<FieldsSnap>(nc->fields);
+  else { fsn = std::make_shared<FieldsSnap>(); parse_fields(read_field_stream(r), fsn->fields, fsn->defs);
+    Decl& d = fsn->d; const FieldMap& fields = fsn->fields;
   for (auto& kv : fields) if (kv.second.tag == 0x19 || kv.second.tag == 0 || kv.second.tag == 2) d.class_fids.insert(kv.first);
-  for (auto& kv : fields) if (kv.second.builtin_unknown >= 0) d.builtin_unknown_fids[kv.first] = uint64_t(kv.second.builtin_unknown);
-  for (auto& kv : fields) d.ftag[kv.first] = kv.second.tag;
-  for (auto& kv : fields) {  // built-in base of each field type: arrays (0x0f / 0x10) and enums (1) name their base; built-in IDs are below 256
-    uint64_t f = kv.first; int64_t b = -1; bool ve = false;
-    for (int step = 0; step < 64; step++) {
-      if (f < 256) { b = int64_t(f); break; }
-      auto it = fields.find(f); if (it == fields.end()) break;
-      const int t = it->second.tag; if (t != 0x0f && t != 0x10 && t != 1) break;
-      if (t == 1) ve = true;
-      f = it->second.base;
+    for (auto& kv : fields) if (kv.second.builtin_unknown >= 0) d.builtin_unknown_fids[kv.first] = uint64_t(kv.second.builtin_unknown);
+    for (auto& kv : fields) d.ftag[kv.first] = kv.second.tag;
+    for (auto& kv : fields) {  // built-in base of each field type: arrays (0x0f / 0x10) and enums (1) name their base; built-in IDs are below 256
+      uint64_t f = kv.first; int64_t b = -1; bool ve = false;
+      for (int step = 0; step < 64; step++) {
+        if (f < 256) { b = int64_t(f); break; }
+        auto it = fields.find(f); if (it == fields.end()) break;
+        const int t = it->second.tag; if (t != 0x0f && t != 0x10 && t != 1) break;
+        if (t == 1) ve = true;
+        f = it->second.base;
+      }
+      d.fbase[kv.first] = b; d.fvia_enum[kv.first] = ve;
+      if (kv.second.tag == 1) { d.fenum[kv.first] = kv.first; if (!kv.second.elabels.empty()) d.fenum_tab[kv.first] = {kv.second.elabels, kv.second.evals}; }
     }
-    d.fbase[kv.first] = b; d.fvia_enum[kv.first] = ve;
-    if (kv.second.tag == 1) { d.fenum[kv.first] = kv.first; if (!kv.second.elabels.empty()) d.fenum_tab[kv.first] = {kv.second.elabels, kv.second.evals}; }
-  }
-  if (!defs.empty()) native_vars_ext(r, h, fields, defs, d, skip_dirs);
-  else native_vars_plain(r, h, fields, d);
-  trans_records(r, d);
+    if (nc) nc->fields = fsn; }
+  const FieldMap& fields = fsn->fields; const DefMap& defs = fsn->defs;
+  Decl d;
+  if (nc) { d.class_fids = fsn->d.class_fids; d.builtin_unknown_fids = fsn->d.builtin_unknown_fids; d.ftag = fsn->d.ftag; d.fbase = fsn->d.fbase;
+    d.fvia_enum = fsn->d.fvia_enum; d.fenum = fsn->d.fenum; d.fenum_tab = fsn->d.fenum_tab; }
+  else { d.class_fids = std::move(fsn->d.class_fids); d.builtin_unknown_fids = std::move(fsn->d.builtin_unknown_fids); d.ftag = std::move(fsn->d.ftag);
+    d.fbase = std::move(fsn->d.fbase); d.fvia_enum = std::move(fsn->d.fvia_enum); d.fenum = std::move(fsn->d.fenum); d.fenum_tab = std::move(fsn->d.fenum_tab); }
+  nvt("fields"); if (!defs.empty()) native_vars_ext(r, h, fields, defs, d, skip_dirs, carrier_streams, named, named_ids, nc);
+  else { if (named) throw ParseError("named open: plain hierarchy not supported"); native_vars_plain(r, h, fields, d); } nvt("ext_end");
+  trans_records(r, d); nvt("trans_records");
   return d;
 }
 
@@ -1943,6 +2237,7 @@ struct Locator {
   Raw r; std::vector<Period> periods; std::vector<BlockDesc> bus, index_blk;
   std::vector<uint64_t> latest;  // index = native ID (1..entries-1); [0] unused
   std::unordered_set<uint64_t> flagged;  // native IDs whose start-time summary flags are not decoded: per-name refusals (FLAGS_SKIP); also a port-link guard input
+  std::unordered_map<uint64_t, std::pair<uint64_t, uint8_t>> flagged_ref;  // of flagged: the record reference and the flags (read only for assertion IDs, assert_records.h)
   // index metadata cap (a bound, not an allocation): at 32 B per native ID, 2 GiB fits tens of millions of IDs
   int64_t budget = int64_t(2) << 30, reserved = 0; uint64_t index_limit = 0, max_records = DECL_LIMIT;
   std::vector<Bytes> cdec; std::vector<Err> cerr;
@@ -1953,7 +2248,9 @@ struct Locator {
 void loc_init(Locator& nv, const Raw& r, const Header& head) {
   nv.r = r;
   const uint64_t max_output = MB2, cache_bytes = 8u << 20;
-  if (r.u(0x28, 4) != 89 || r.u(0x3b, 1) != 11 || head.bsh != 65536) throw ParseError("index: unsupported version/configuration/block size");
+  if (r.u(0x28, 4) != 89) throw ParseError("index: " + hdr_checkpoint_why(r.u(0x28, 4)));
+  if (r.u(0x3b, 1) != 11) throw ParseError("index: " + hdr_blkcfg_why(r.u(0x3b, 1)));
+  if (head.bsh != 65536) throw ParseError("index: unsupported block size " + u2s(head.bsh) + " (expected 65536)");
   if (r.u(0x8c4, 1) != 1) throw ParseError("index: only 64-bit start-time entries supported");
   uint64_t n = r.u(0x898, 4);
   if (!(1 <= n && n <= nv.max_records)) throw ParseError("index: unreasonable period count");
@@ -2019,7 +2316,7 @@ void loc_init(Locator& nv, const Raw& r, const Header& head) {
       if (logical && !flags && (logical >> 16) < nv.index_blk.size()) { if (!nv.carry_doff) throw ParseError(DUMP_OFF_REASON); nv.doff_head = logical; }
       else if (logical || flags) throw ParseError("index: invalid null native-ID entry");
     }
-    else if (flags & ~3) nv.flagged.insert(i);  // fail closed per ID (FLAGS_SKIP), not per file
+    else if (flags & ~3) { nv.flagged.insert(i); nv.flagged_ref[i] = {logical, flags}; }  // fail closed per ID (FLAGS_SKIP), not per file
     else nv.latest[i] = logical;
   }
   nv.index_limit = std::min<uint64_t>(nv.max_records, uint64_t(std::max<int64_t>(0, (nv.budget - nv.reserved) / 2048)));
@@ -2114,10 +2411,10 @@ Bytes dec_stage_sizes(const uint8_t* p, uint64_t n, size_t lim, size_t& maxstage
 }
 Tables dictionaries(const Raw& r, const Header& h, int T) {
   Tables t; const uint64_t max_output = DICT_MAX_BYTES;
-  if (r.u(0x3b, 1) != 11) throw ParseError("time dictionaries: unsupported file configuration");
+  if (r.u(0x3b, 1) != 11) throw ParseError("time dictionaries: " + hdr_blkcfg_why(r.u(0x3b, 1)));
   uint64_t offset = r.u(h.section + 0x78, 8);
   if (!offset) {
-    if (r.u(0x28, 4) != 89) throw ParseError("unsupported direct-time file version");
+    if (r.u(0x28, 4) != 89) throw ParseError("direct-time records: " + hdr_checkpoint_why(r.u(0x28, 4)));
     uint64_t count = r.u(0x898, 4);
     if (!(1 <= count && count <= 1000000)) throw ParseError("direct-time period count limit");
     t.start.assign(count + 1, 0); return t;
@@ -2547,6 +2844,12 @@ std::string typed_stream(const Locator& loc, const Tables& tables, const Raw& r,
   for (auto& x : rows) o += "r " + std::to_string(x.first) + " " + x.second + "\n";
   return o;
 }
+#include "assert_records.h"
+// a full name without its trailing [l:r] range (the named open's names may come with or without it)
+static std::string norange_of(const std::string& f) {
+  if (!f.empty() && f.back() == ']') { size_t o = f.rfind('['); if (o != std::string::npos && f.find(':', o) != std::string::npos) return f.substr(0, o); }
+  return f;
+}
 void build_impl(const uint8_t* data, size_t n, const Options& opt, Result& res) {
   const char* cap_env = getenv("FPLAN_MAX_PLAN_BYTES"); std::string cap_err; plancap::Src cap_src;
   const uint64_t MAX_PLAN_BYTES = plancap::cap(n, cap_env, "FPLAN_MAX_PLAN_BYTES", getenv("RUN_PLAN_BUDGET_MB"), cap_err, &cap_src);
@@ -2565,14 +2868,23 @@ void build_impl(const uint8_t* data, size_t n, const Options& opt, Result& res) 
   Decl decl; Locator loc; Tables tables; ArrayAliasMap amap;
   loc.carry_doff = opt.dump_off;
   bool array_alias_flag = r.u(2 * H.section + 0x180, 8) != 0;
-  auto fd = std::async(std::launch::async, [&] { return capture([&] { decl = native_vars(r, opt.allow_partial && opt.skip_dirs); }); });
+  const bool named = !opt.named_scopes.empty() || !opt.named_ids.empty(); std::unordered_set<std::string> named_set(opt.named_scopes.begin(), opt.named_scopes.end());
+  std::unordered_set<uint64_t> named_id_set(opt.named_ids.begin(), opt.named_ids.end());
+  // named open: the first declaration pass keeps its record skim for the second pass (and, through Options::named_cache, for
+  // a later plan of the same file)
+  NamedCache ncache_local; NamedCache* ncache = opt.named_cache ? opt.named_cache.get() : &ncache_local;
+  auto fd = std::async(std::launch::async, [&] { return capture([&] { decl = native_vars(r, opt.allow_partial && opt.skip_dirs, opt.carrier_streams, named ? &named_set : nullptr,
+                                                                                      named_id_set.empty() ? nullptr : &named_id_set, named ? ncache : nullptr); }); });
   auto fn = std::async(std::launch::async, [&] { return capture([&] { loc_init(loc, r, H); }); });
   auto ft = std::async(std::launch::async, [&] { return capture([&] { tables = dictionaries(r, H, T); }); });
   auto fm = std::async(std::launch::async, [&] { return array_alias_flag ? capture([&] { amap = array_alias_parse(r, H); }) : Err(); });
+  // the port-link tables depend on the file bytes alone: decoded beside the parse (one thread: where the links are used);
+  // an error is raised where the links are used. A named open decodes them below, only when it needs them.
+  portlinks::Result pl_bg;
+  auto fp = std::async(T > 1 ? std::launch::async : std::launch::deferred, [&] { return opt.port_links && !named ? capture([&] { pl_bg = portlinks::decode(r.b, r.n, H.section); }) : Err(); });
+  struct JoinP { std::future<Err>& f; ~JoinP() { if (f.valid() && f.wait_for(std::chrono::seconds(0)) != std::future_status::deferred) f.wait(); } } fp_join{fp};  // a parse error: the decode finishes first
   Err ed = fd.get(), en = fn.get(), et = ft.get(), em = fm.get();
   if (ed) ed.raise();
-  if (en) en.raise();
-  if (et) et.raise();
   if ((decl.fdefs || decl.plain_groups) && array_alias_flag) {
     if (em) em.raise();
     uint64_t limit = uint64_t(loc.index_blk.size()) * 65536;
@@ -2583,6 +2895,48 @@ void build_impl(const uint8_t* data, size_t n, const Options& opt, Result& res) 
   mark("parse");
   loc_decode_index(loc, T, opt.index_willneed);
   mark("index_decode");
+  // named open with port links: the links are decoded first, and every member of a net (link pairs + the FSDB alias table)
+  // that holds a planned declaration is declared too (its scope is planned), so the link rules below see the whole net
+  // (widths, later-directory scopes, names) as the full open does. The file-wide rules read the index, which is whole.
+  std::shared_ptr<const portlinks::Result> pl_pre; std::unordered_set<uint64_t> named_members;  // (read only: shared with Options::named_cache, not copied)
+   // the members of the asked nets
+  if (named && opt.port_links) {
+    // the asked names and IDs; links are decoded only when one of them has no stream of its own
+    auto norange = norange_of;
+    std::unordered_set<std::string> asked_n; for (auto& x : opt.named_names) { asked_n.insert(x); asked_n.insert(norange(x)); }
+    std::unordered_set<uint64_t> have(named_id_set.begin(), named_id_set.end()), declared;
+    for (auto& sg : decl.sig) if (!sg.pkg && sg.id) { declared.insert(sg.id); if (!asked_n.empty()) { const std::string f = sig_full(decl, sg); if (asked_n.count(f) || asked_n.count(norange(f))) have.insert(sg.id); } }
+    bool need = false; for (uint64_t id : have) { const uint64_t z = resolve_alias(decl.plain, id); if (!((amap.has(z) || loc.has_latest(z)) && (amap.has(z) ? amap.at(z) : loc.latest[z]) != 0)) need = true; }
+    if (need && !opt.force_log.empty()) throw ParseError("named open: a force log is given (its targets are matched over the whole file); open the file in full");
+    if (need) {  // (a later plan of the same file through Options::named_cache: the links as first decoded)
+      if (ncache->links) pl_pre = std::static_pointer_cast<const portlinks::Result>(ncache->links);
+      else { auto p = std::make_shared<portlinks::Result>(portlinks::decode(r.b, r.n, H.section)); pl_pre = p; if (opt.named_cache) ncache->links = p; }
+      mark("named_links_decode"); }
+    if (pl_pre && pl_pre->why.empty() && !pl_pre->link.empty()) {
+      std::unordered_map<uint64_t, uint64_t> uf;
+      std::function<uint64_t(uint64_t)> find = [&](uint64_t x) { auto it = uf.find(x); if (it == uf.end() || it->second == x) return x; uint64_t q = find(it->second); uf[x] = q; return q; };
+      auto unite = [&](uint64_t a, uint64_t b) { a = find(a); b = find(b); if (a != b) uf[a] = b; };
+      for (auto& kv : pl_pre->link) unite(kv.first, kv.second);
+      for (auto& kv : decl.plain) unite(kv.first, kv.second);
+      // the nets of the asked names and IDs only (other declarations in the asked scopes are not linked by this open)
+      std::unordered_set<uint64_t> roots;
+      for (uint64_t id : have) if (uf.count(id)) roots.insert(find(id));
+      std::unordered_set<uint64_t> missing;
+      auto chk = [&](uint64_t id) { if (!roots.count(find(id))) return; named_members.insert(id); if (!declared.count(id)) missing.insert(id); };
+      for (auto& kv : pl_pre->link) { chk(kv.first); chk(kv.second); }
+      for (auto& kv : decl.plain) { chk(kv.first); chk(kv.second); }
+      mark("named_members");
+      if (!missing.empty()) {
+        std::unordered_set<uint64_t> ids2 = named_id_set; ids2.insert(missing.begin(), missing.end());
+        const bool had_fdefs = decl.fdefs || decl.plain_groups;
+        decl = native_vars(r, opt.allow_partial && opt.skip_dirs, opt.carrier_streams, &named_set, &ids2, ncache);
+        if (!had_fdefs && (decl.fdefs || decl.plain_groups) && array_alias_flag) throw ParseError("named open: the asked nets reach array declarations not read in this open; open the file in full");
+        mark("named_decl2");
+      }
+    }
+  }
+  if (en) en.raise();
+  if (et) et.raise();
   // Dump-off stream (Options::dump_off): native-ID entry 0 holds a record reference when the dump was switched off during
   // the run. It is walked like any stream; every record must be a 1-bit inline record (the shape every dump-off file seen
   // has). Its records go to the plan's O section; the converter decodes them and checks the off/on order. Any other shape
@@ -2602,8 +2956,10 @@ void build_impl(const uint8_t* data, size_t n, const Options& opt, Result& res) 
   const char* R_CLAIM_FORCED = forcelog::CLAIM_FORCED;   // shared with the merge's lift (run_plan_threaded.cpp)
   const char* R_CLAIM_UNUSABLE = "port copy: values not linked yet; computed values refused: the force log could not be used, so a force or deposit cannot be ruled out";
   res.claim_block = R_CLAIM_NOLINKS;  // fail closed until the links are decoded and checked below
-  if (opt.port_links) {  // x=0 IDENTITY port-copy links from the FSDB (0xf0 + 0x538), fail closed
-    portlinks::Result pl = portlinks::decode(r.b, r.n, H.section);
+  std::unordered_map<uint64_t, uint64_t> link_prev; std::unordered_set<uint64_t> link_new;  // (links_off_view) what each applied link replaced
+  if (opt.port_links && (!named || pl_pre)) {  // x=0 IDENTITY port-copy links from the FSDB (0xf0 + 0x538), fail closed (named open: only when decoded above)
+    if (!pl_pre) if (Err ep = fp.get()) ep.raise();
+    const portlinks::Result& pl = pl_pre ? *pl_pre : pl_bg;
     uint64_t used = 0, skipped = 0, mut_moved = 0; bool mut_on = false;
     auto has_values = [&](uint64_t id) { uint64_t z = resolve_alias(decl.plain, id); return (amap.has(z) || loc.has_latest(z)) && (amap.has(z) ? amap.at(z) : loc.latest[z]) != 0; };
     uint64_t collide = 0, widthmis = 0, viaalias = 0, ownstream = 0, forced = 0, noscope = 0, wholefile = 0, ownstream_comp = 0, late_scope = 0, late_member = 0, ownfile = 0;
@@ -2638,22 +2994,31 @@ void build_impl(const uint8_t* data, size_t n, const Options& opt, Result& res) 
         if (dump) for (auto& r : pl.refused) { q.push_back(r.pc); if (r.cand) q.push_back(r.cand); }
         std::sort(q.begin(), q.end()); q.erase(std::unique(q.begin(), q.end()), q.end());
         if (!q.empty()) {
-          for (auto& sg : decl.sig) { if (sg.pkg || !std::binary_search(q.begin(), q.end(), sg.id)) continue;
-            idnames[sg.id].push_back(rform(sig_full(decl, sg))); idbits.emplace(sg.id, sg.bits); }
+          // both declaration scans run on T threads over fixed chunks of the declaration table; each chunk keeps its hits
+          // in declaration order and the chunks are taken in order, so idnames / idbits / the counts are the serial ones
+          const size_t NS = decl.sig.size(), DCH = 16384, nch = (NS + DCH - 1) / DCH;
+          std::vector<std::vector<std::pair<size_t, std::string>>> hit(nch);
+          pfor(nch, T, 1, [&](size_t ci, int) { for (size_t i = ci * DCH, e = std::min(NS, i + DCH); i < e; i++) { const Sig& sg = decl.sig[i];
+            if (!sg.pkg && std::binary_search(q.begin(), q.end(), sg.id)) hit[ci].push_back({i, rform(sig_full(decl, sg))}); } });
+          for (auto& h : hit) { for (auto& x : h) { const Sig& sg = decl.sig[x.first]; idnames[sg.id].push_back(std::move(x.second)); idbits.emplace(sg.id, sg.bits); }
+            std::vector<std::pair<size_t, std::string>>().swap(h); }
           auto fnv = [](uint64_t h, std::string_view t) { for (unsigned char c : t) if (c != '\\' && c != ' ') { h ^= c; h *= 1099511628211ULL; } return h; };
           const uint64_t H0 = 14695981039346656037ULL;
           std::unordered_set<uint64_t> want; std::unordered_map<std::string, uint32_t> asked;
           for (auto& kv : idnames) for (auto& k : kv.second) { want.insert(fnv(H0, k)); asked.emplace(k, 0); }
           std::vector<uint64_t> hs(decl.scopes.size());
-          for (uint32_t c = 0; c < hs.size(); c++) hs[c] = fnv(fnv(H0, decl.scopes.full(c)), ".");
-          for (auto& sg : decl.sig) { if (sg.pkg || !want.count(fnv(hs[sg.scope], sg.name))) continue;
-            auto it = asked.find(rform(sig_full(decl, sg))); if (it != asked.end()) it->second++; }
+          pfor(hs.size(), T, 1024, [&](size_t c, int) { hs[c] = fnv(fnv(H0, decl.scopes.full(uint32_t(c))), "."); });
+          // want / asked are only read while the threads run; each thread counts its matches, added after the join
+          std::vector<std::vector<uint32_t*>> cnt(size_t(std::max(T, 1)));
+          pfor(NS, T, 4096, [&](size_t i, int tid) { const Sig& sg = decl.sig[i]; if (sg.pkg || !want.count(fnv(hs[sg.scope], sg.name))) return;
+            auto it = asked.find(rform(sig_full(decl, sg))); if (it != asked.end()) cnt[size_t(tid)].push_back(&it->second); });
+          for (auto& v : cnt) for (uint32_t* c : v) ++*c;
           for (auto& kv : asked) if (kv.second) ncount.emplace(kv.first, kv.second);
         }
       }
       std::vector<std::pair<uint64_t, uint64_t>> add;
       auto nm = [&](uint64_t id) { auto it = idnames.find(id); return it == idnames.end() || it->second.empty() ? std::string("-") : it->second[0]; };
-      auto say = [&](uint64_t a, uint64_t b, const char* st) { if (dump) fprintf(dump, "%s\t%s\t%s\t%llu\t%llu\n", nm(a).c_str(), nm(b).c_str(), st, (unsigned long long)a, (unsigned long long)b); };
+      auto say = [&](uint64_t a, uint64_t b, const char* st) { if (opt.link_decisions) res.link_decisions.push_back({a, b, st}); if (dump) fprintf(dump, "%s\t%s\t%s\t%llu\t%llu\t-\n", nm(a).c_str(), nm(b).c_str(), st, (unsigned long long)a, (unsigned long long)b); };
       // ---- full-scope declaration + force log -> components that are never linked ----
       const char* R_SCOPE = "port copy: link refused, dump not declared full-scope";
       bool refuse_all = !opt.full_scope; std::string all_reason = refuse_all ? R_SCOPE : "";
@@ -2698,6 +3063,7 @@ void build_impl(const uint8_t* data, size_t n, const Options& opt, Result& res) 
         for (auto& sg : decl.sig) if (!sg.pkg && sg.dir > 0 && roots.count(find(sg.id))) late_comp.emplace(find(sg.id), R_LATE_SCOPE);
         std::sort(members.begin(), members.end()); members.erase(std::unique(members.begin(), members.end()), members.end());
         for (uint64_t id : members) {
+          if (named && !named_members.count(id)) continue;  // named open: only the asked nets' members are walked
           uint64_t r0 = find(id); if (late_comp.count(r0)) continue;
           uint64_t z = resolve_alias(decl.plain, id);
           auto ex = opt.exclude_streams.find(z);
@@ -2803,25 +3169,44 @@ void build_impl(const uint8_t* data, size_t n, const Options& opt, Result& res) 
       }
       if (dump) {  // port copies not linked at decode (no link pair reached the loop above); candidate "-" when none
         auto nm0 = [&](uint64_t id) { return id ? nm(id) : std::string("-"); };
-        for (auto& q : pl.refused) fprintf(dump, "%s\t%s\t%s\t%llu\t%llu\n", nm(q.pc).c_str(), nm0(q.cand).c_str(), q.status, (unsigned long long)q.pc, (unsigned long long)q.cand);
+        for (auto& q : pl.refused) fprintf(dump, "%s\t%s\t%s\t%llu\t%llu\t%s\n", nm(q.pc).c_str(), nm0(q.cand).c_str(), q.status, (unsigned long long)q.pc, (unsigned long long)q.cand, q.why.c_str());
         fclose(dump); }
 #ifdef FPLAN_TEST_HOOKS
       if (getenv("FPLAN_TEST_PL_SHIFT")) { mut_on = true; }  // TEST-ONLY red mutant (test build only)
 #endif
       if (mut_on) {  // TEST-ONLY red mutant: each link moved to the next owner of the same width (wrong values)
-        std::map<int64_t, std::vector<size_t>> byw; for (size_t q = 0; q < add.size(); q++) byw[idbits[add[q].first]].push_back(q);
+        auto wof = [&](const std::pair<uint64_t, uint64_t>& x) -> int64_t { auto i = idbits.find(x.first); if (i != idbits.end()) return i->second; i = idbits.find(x.second); return i != idbits.end() ? i->second : -1; };
+        std::map<int64_t, std::vector<size_t>> byw; for (size_t q = 0; q < add.size(); q++) byw[wof(add[q])].push_back(q);  // same width (a copy not declared here: its owner's)
         std::vector<std::pair<uint64_t, uint64_t>> m = add;
         for (auto& g : byw) for (size_t q = 0; q < g.second.size(); q++) m[g.second[q]].second = add[g.second[(q + 1) % g.second.size()]].second;
+        {  // a link left on its owner (alone in its width, as in a named open): moved to the next declared owner of that width with values
+          std::vector<uint64_t> ids; ids.reserve(idbits.size()); for (auto& kv : idbits) ids.push_back(kv.first); std::sort(ids.begin(), ids.end());
+          std::unordered_map<uint64_t, std::set<int64_t>> rw; for (auto& kv : idbits) rw[resolve_alias(decl.plain, kv.first)].insert(kv.second);  // one width per stream
+          for (size_t q = 0; q < add.size(); q++) {
+            if (resolve_alias(decl.plain, m[q].second) != resolve_alias(decl.plain, add[q].second)) continue;
+            const uint64_t own = resolve_alias(decl.plain, add[q].second); const int64_t w = wof(add[q]); uint64_t pick = 0; if (w < 0) continue;
+            for (int pass = 0; pass < 2 && !pick; pass++)
+              for (auto it = pass ? ids.begin() : std::upper_bound(ids.begin(), ids.end(), add[q].second); it != ids.end(); ++it)
+                if (*it != add[q].first && idbits.at(*it) == w && has_values(*it) && resolve_alias(decl.plain, *it) != own && rw[resolve_alias(decl.plain, *it)].size() == 1) { pick = *it; break; }
+            if (pick) m[q].second = pick;
+          }
+        }
         for (size_t q = 0; q < add.size(); q++) if (m[q].second != add[q].second) mut_moved++;
         add.swap(m);
       }
-      for (auto& x : add) { decl.plain[x.first] = x.second; used++; }
+      if (opt.link_decisions) {  // linked: the stored ID the copy reads; then the copies the decode refused
+        std::unordered_map<uint64_t, uint64_t> src; for (auto& x : add) src[x.first] = x.second;
+        for (auto& d : res.link_decisions) if (!strcmp(d.rule, "linked")) d.source = src[d.copy];
+        for (auto& q : pl.refused) res.link_decisions.push_back({q.pc, q.cand, q.status}); }
+      for (auto& x : add) { if (opt.links_off_view) { auto it = decl.plain.find(x.first); if (it == decl.plain.end()) link_new.insert(x.first); else link_prev.emplace(x.first, it->second); }
+        decl.plain[x.first] = x.second; used++; }
     }
     res.pl_json_scope = opt.full_scope ? "declared by the producer (--full-scope-dump)" : "not declared: no port copy linked";
     res.pl_json_force = fl_state == "none" ? "none given" : fl_state == "unusable" ? "unusable: " + fl_why : "used: " + std::to_string(fl_targets) + " targets, " + std::to_string(forced) + " links refused";
     res.port_links = "PORTLINKS " + std::string(pl.why.empty() ? "decoded" : "none: " + pl.why) + " records " + std::to_string(pl.nrec) + " t0 " + std::to_string(pl.t0) +
                      " t1 " + std::to_string(pl.t1) + " identity " + std::to_string(pl.identity) + " linked " + std::to_string(used) + " carried_via_alias " + std::to_string(viaalias) + " own_stream_refused " + std::to_string(ownstream) + " own_stream_component_refused " + std::to_string(ownstream_comp) + " own_stream_file_refused " + std::to_string(ownfile) + " skipped " + std::to_string(skipped) + " name_collision " + std::to_string(collide) + " width_mismatch " + std::to_string(widthmis) +
                      " held_unproven " + std::to_string(pl.held_unproven) + " no_path " + std::to_string(pl.refused_nopath) + " multi_owner " + std::to_string(pl.refused_multi) +
+                     " no_path_no_record " + std::to_string(pl.nopath_norecord) + " no_path_evaluator " + std::to_string(pl.nopath_evaluator) +
                      " x_nonzero_refused " + std::to_string(pl.x_nonzero) +
                      " full_scope " + std::string(opt.full_scope ? "declared" : "not_declared") + " no_full_scope_refused " + std::to_string(noscope) +
                      " force_log " + fl_state + " force_targets " + std::to_string(fl_targets) + " force_events " + std::to_string(fl_events) +
@@ -2841,6 +3226,22 @@ void build_impl(const uint8_t* data, size_t n, const Options& opt, Result& res) 
       res.ids += std::to_string(i) + "\t" + std::to_string(S[i].id) + "\t" + std::to_string(S[i].pkg ? 0 : resolve_alias(decl.plain, S[i].id)) + "\t" + std::to_string(S[i].field_id) + "\t" +
                  std::to_string(S[i].bits) + "\t" + std::to_string(S[i].left) + "\t" + std::to_string(S[i].right) + "\t" + sig_full(decl, S[i]) + "\n";
   }
+  if (opt.links_off_view) {  // the same declarations resolved without the port links applied above (each link undone)
+    auto resolve_off = [&](uint64_t id) { if (id == 0) throw ParseError("invalid ordinary alias ID"); size_t steps = 0;
+      for (;;) { if (link_new.count(id)) return id; auto p = link_prev.find(id); if (p != link_prev.end()) id = p->second;
+        else { auto it = decl.plain.find(id); if (it == decl.plain.end()) return id; id = it->second; }
+        if (++steps > decl.plain.size() + 1) throw ParseError("ordinary alias cycle"); } };
+    auto has_values = [&](uint64_t z) { return (amap.has(z) || loc.has_latest(z)) && (amap.has(z) ? amap.at(z) : loc.latest[z]) != 0; };
+    std::unordered_set<uint64_t> seen;
+    for (auto& g : decl.sig) if (!g.pkg && g.id && seen.insert(g.id).second) {
+      const uint64_t on = resolve_alias(decl.plain, g.id), off = resolve_off(g.id);
+      res.link_views.push_back({g.id, on, off, has_values(on), has_values(off)}); }
+    if (opt.ids) { res.ids_off = "# FSIDS1 columns=decl_index idcode resolved field_id bits left right full_name\n";
+      for (size_t i = 0; i < decl.sig.size(); ++i) { const Sig& g = decl.sig[i];
+        res.ids_off += std::to_string(i) + "\t" + std::to_string(g.id) + "\t" + std::to_string(g.pkg ? 0 : resolve_off(g.id)) + "\t" + std::to_string(g.field_id) + "\t" +
+                       std::to_string(g.bits) + "\t" + std::to_string(g.left) + "\t" + std::to_string(g.right) + "\t" + sig_full(decl, g) + "\n"; } }
+  }
+  for (size_t i = 1; i < loc.latest.size(); i++) if (loc.latest[i]) res.stored_streams++;
   auto in_loc = [&](uint64_t id) { return amap.has(id) || loc.has_latest(id); };
   auto logical_of = [&](uint64_t id) { return amap.has(id) ? amap.at(id) : loc.latest[id]; };
   auto is_string = [&](const Sig& s) { return s.bits == 0 && s.field_id == 19; };
@@ -2905,14 +3306,19 @@ void build_impl(const uint8_t* data, size_t n, const Options& opt, Result& res) 
   }
   std::unordered_set<uint32_t> excluded_sig;  // signal indices refused through Options::exclude_streams
   Groups phys; std::vector<std::pair<uint64_t, uint32_t>> pent;  // stream_id -> groups, first-appearance order
+  // each group's stream and verdict on T threads (lookups only), then taken in group order on this thread
+  std::vector<uint64_t> g_sid(gid.size()); std::vector<uint8_t> g_why(gid.size());
+  pfor(gid.size(), T, 4096, [&](size_t g, int) {
+    const uint64_t stream_id = resolve_alias(decl.plain, gid[g]); g_sid[g] = stream_id;
+    g_why[g] = loc.flagged.count(stream_id) ? 1 : !in_loc(stream_id) ? 2 : decl.fdefs && !logical_of(stream_id) ? 3 : 0; });
   for (uint32_t g = 0; g < gid.size(); g++) {
-    uint64_t stream_id = resolve_alias(decl.plain, gid[g]);
-    if (loc.flagged.count(stream_id)) { for (auto s : gsig[g]) refusals.push_back({FLAGS_SKIP, s}); continue; }
-    if (!in_loc(stream_id)) { for (auto s : gsig[g]) refusals.push_back({"no supported physical index", s}); continue; }
-    uint64_t logical = logical_of(stream_id);
-    if (decl.fdefs && !logical) { for (auto s : gsig[g]) refusals.push_back({NOINDEX, s}); continue; }
+    const uint64_t stream_id = g_sid[g];
+    if (g_why[g] == 1) { for (auto s : gsig[g]) refusals.push_back({FLAGS_SKIP, s}); continue; }
+    if (g_why[g] == 2) { for (auto s : gsig[g]) refusals.push_back({"no supported physical index", s}); continue; }
+    if (g_why[g] == 3) { for (auto s : gsig[g]) refusals.push_back({NOINDEX, s}); continue; }
     pent.push_back({stream_id, g});
   }
+  std::vector<uint64_t>().swap(g_sid); std::vector<uint8_t>().swap(g_why);
   rss_mark("classify_streams_of");
   phys.build(pent, T);
   rss_mark("classify_phys");
@@ -3004,15 +3410,45 @@ void build_impl(const uint8_t* data, size_t n, const Options& opt, Result& res) 
     res.decl = std::move(d.body); res.decl_set = d.set; res.decl_scopes = d.scopes; res.decl_note = std::move(d.note);
   }
   rss_mark("decl_side");
+  // named open with asked names (or IDs): only the streams that hold an asked name, an asked ID or a member of an asked net
+  // are planned (walked, windowed, written). The other declarations of the asked scopes stay declared and are not planned.
+  std::unordered_set<std::string> want_n; std::unordered_set<uint64_t> want_id;
+  const bool want_some = named && (!opt.named_names.empty() || !opt.named_ids.empty());
+  if (want_some) {
+    for (auto& x : opt.named_names) { want_n.insert(x); want_n.insert(norange_of(x)); }
+    want_id.insert(named_id_set.begin(), named_id_set.end()); want_id.insert(named_members.begin(), named_members.end());
+  }
+  auto wanted = [&](uint32_t s) { if (want_id.count(S[s].id)) return true; if (want_n.empty()) return false;
+    const std::string f = sig_full(decl, S[s]); return want_n.count(f) > 0 || want_n.count(norange_of(f)) > 0; };
   std::vector<uint32_t> sdecl;  // every stream's declarations, one array (Stream::decls)
+  // real / string streams (opt.typed): each one's rows are read on T threads into its own slot, then taken in group order
+  // below. The text table (string streams) is loaded once first, so the threads only read it; when it loads empty (a
+  // stream would load it again) the reads run on this thread.
+  std::vector<uint32_t> typed_ix(phys.size(), UINT32_MAX); std::vector<std::pair<std::string, std::string>> typed_out;  // (out, why)
+  if (opt.typed) {
+    bool any_string = false; std::vector<uint32_t> tg;
+    for (uint32_t pg = 0; pg < phys.size(); pg++) {
+      const U32Span ph = phys[pg]; const uint32_t s0 = gsig[ph[0]][0];
+      if (S[s0].bits || (S[s0].field_id != 16 && S[s0].field_id != 19)) continue;
+      typed_ix[pg] = uint32_t(tg.size()); tg.push_back(pg); if (S[s0].field_id == 19) any_string = true;
+    }
+    if (any_string) capture([&] { text_table = load_text_table(r, H); });
+    typed_out.resize(tg.size());
+    pfor(tg.size(), any_string && text_table.empty() ? 1 : T, 1, [&](size_t i, int) {
+      const uint32_t pg = tg[i]; const U32Span ph = phys[pg]; std::vector<uint32_t> decls;
+      for (auto g : ph) decls.insert(decls.end(), gsig[g].begin(), gsig[g].end());
+      typed_out[i].first = typed_stream(loc, tables, r, H, text_table, S, decl, decls, logical_of(phys.key[pg]), S[decls[0]].field_id, typed_out[i].second);
+    });
+  }
   for (uint32_t pg = 0; pg < phys.size(); pg++) {
     const std::pair<uint64_t, U32Span> ph{phys.key[pg], phys[pg]};
     uint32_t repg = ph.second[0]; std::vector<uint32_t> decls;
     for (auto g : ph.second) decls.insert(decls.end(), gsig[g].begin(), gsig[g].end());
+    if (want_some) { bool any = false; for (auto s : decls) if (wanted(s)) { any = true; break; } if (!any) continue; }
     int64_t bits = S[gsig[repg][0]].bits;
-    if (!bits && opt.typed && (S[decls[0]].field_id == 16 || S[decls[0]].field_id == 19)) {  // real / string values
-      std::string why; std::string out = typed_stream(loc, tables, r, H, text_table, S, decl, decls, logical_of(ph.first), S[decls[0]].field_id, why);
-      if (why.empty()) { res.typed += out; res.typed_vars += decls.size(); continue; }
+    if (typed_ix[pg] != UINT32_MAX) {  // real / string values
+      auto& to = typed_out[typed_ix[pg]]; std::string& why = to.second;
+      if (why.empty()) { res.typed += to.first; std::string().swap(to.first); res.typed_vars += decls.size(); continue; }
       typed_why.push_back({ph.first, why});
     }
     if (!bits) { for (auto s : decls) { const char* k = nonbit_skip(S[s]); refusals.push_back({k ? k : "non-bit width", s}); } continue; }
@@ -3210,7 +3646,7 @@ void build_impl(const uint8_t* data, size_t n, const Options& opt, Result& res) 
     if (o.status == 1) { for (auto s : sm.decls) refusals.push_back({"records: " + oerr, s}); continue; }
     if (o.has_derived) for (auto s : sm.decls) derived.push_back({S[s].id, sm.stream_id, o.derived, sig_full(decl, S[s])});
     if (o.has_derived && !opt.derived_prefix) { for (auto s : sm.decls) refusals.push_back({DERIVED_SKIP, s}); continue; }
-    if (o.late) if (const char* why = late_class_why(sm, o)) { for (auto s : sm.decls) refusals.push_back({why, s}); continue; }
+    if (o.late && !opt.keep_late) if (const char* why = late_class_why(sm, o)) { for (auto s : sm.decls) refusals.push_back({why, s}); continue; }
     {
       auto name_err = [&](const DeclTok& d) { const Err& x = ET[d.err]; return x.kind == 1 && x.msg.compare(0, strlen(NAME_PREFIX), NAME_PREFIX) == 0; };
       auto dt = dtok[k];
@@ -3234,11 +3670,16 @@ void build_impl(const uint8_t* data, size_t n, const Options& opt, Result& res) 
   // A transaction record (TRANS_SKIP) has no value kind: it is refused by name on the strict route too, so the side step
   // keeps the file's computed names. TEST-ONLY red (FPLAN_TEST_TRANS_BLOCK=1): a transaction record blocks the strict plan.
   const bool trans_blocks = FPLAN_TEST_ENV("FPLAN_TEST_TRANS_BLOCK") != nullptr;
+  // An unpacked array or struct over the per-item row bound (big_reason) is refused by name on the strict route too, with
+  // its element count, so the side step keeps the file's other computed names. TEST-ONLY red (FPLAN_TEST_BIG_BLOCK=1):
+  // such a declaration blocks the strict plan again (the old whole-file refusal).
+  const bool big_blocks = FPLAN_TEST_ENV("FPLAN_TEST_BIG_BLOCK") != nullptr;
+  auto big_reason_of = [&](const std::string& r) { return r.compare(0, strlen(BIG_PREFIX), BIG_PREFIX) == 0; };
   static const char* const NAME_REASON = NAME_PREFIX + 6;  // "ambiguous/unsupported ...", as pushed above (prefix "plan: " dropped)
   auto onename_reason = [&](const std::string& r) { return r == LATE_SKIP || r == STATIC_SKIP || r == NAME_SHARED || r.compare(0, strlen(NAME_REASON), NAME_REASON) == 0; };
   auto blocking_count = [&]() {
     std::map<std::string, uint64_t> c;
-    for (auto& x : refusals) if (x.first != STRING_SKIP && x.first != REAL_SKIP && x.first != EVENT_SKIP && x.first != DERIVED_SKIP && x.first != NOINDEX && x.first != PKG_SKIP && !class_reason(x.first) && (trans_blocks || x.first != TRANS_SKIP) && x.first != FLAGS_SKIP && (assert_blocks || x.first != ASSERT_SKIP) && (onename_blocks || !onename_reason(x.first))) c[x.first]++;
+    for (auto& x : refusals) if (x.first != STRING_SKIP && x.first != REAL_SKIP && x.first != EVENT_SKIP && x.first != DERIVED_SKIP && x.first != NOINDEX && x.first != PKG_SKIP && !class_reason(x.first) && (trans_blocks || x.first != TRANS_SKIP) && x.first != FLAGS_SKIP && (assert_blocks || x.first != ASSERT_SKIP) && (onename_blocks || !onename_reason(x.first)) && (big_blocks || !big_reason_of(x.first))) c[x.first]++;
     return c;
   };
   if (!opt.allow_partial) {
@@ -3249,7 +3690,7 @@ void build_impl(const uint8_t* data, size_t n, const Options& opt, Result& res) 
       throw ParseError(m);
     }
   }
-  if (good.empty()) throw ParseError("plan3: no plannable stream");
+  if (good.empty() && !(named && opt.named_empty_ok)) throw ParseError("plan3: no plannable stream");  // (a named open may ask only computed names)
 
   rss_mark("export_plan");
   // ---- export_plan (base FSRAWPLAN2)
@@ -3323,7 +3764,7 @@ void build_impl(const uint8_t* data, size_t n, const Options& opt, Result& res) 
   }
   mark("windows");
   if (windows.size() > MAX_WINDOWS) throw ParseError("plan: window count limit");
-  if (!(1 <= good.size() && good.size() <= MAX_COUNT) || !(1 <= nper && nper <= MAX_COUNT)) throw ParseError("plan: count limit");
+  if (!((1 <= good.size() || (named && opt.named_empty_ok)) && good.size() <= MAX_COUNT) || !(1 <= nper && nper <= MAX_COUNT)) throw ParseError("plan: count limit");
   if (tables.start.size() - 1 != nper) throw ParseError("plan: period/dictionary mismatch");
   if (nbus > MAX_BLOCKS || nindex > MAX_BLOCKS) throw ParseError("plan: block count limit");
   {
@@ -3406,7 +3847,7 @@ void build_impl(const uint8_t* data, size_t n, const Options& opt, Result& res) 
   // ---- plan3 extras: every declaration of each good stream; duplicates merged / refused
   // seen: first declaration of each full name and its stream (the old (rep, bits, left, right) are read back from them)
   const SigNameKey sk{&S}; size_t ndecl = 0; for (size_t k : good) ndecl += streams[k].decls.size();
-  SigNameSet seen(ndecl, sk);
+  SigNameSet seen(0, sk);
   // A/D text per good stream: "A 0" for a stream with no aliases (xt[0]); others hold their own row
   std::vector<uint32_t> xid(streams.size(), 0); std::vector<std::string> xt(1, "A 0\n");
   auto extra_of = [&](size_t k) -> const std::string& { return xt[xid[k]]; };
@@ -3414,9 +3855,52 @@ void build_impl(const uint8_t* data, size_t n, const Options& opt, Result& res) 
   std::vector<std::vector<std::string>> alias_heads(opt.emit_struct ? streams.size() : 0);
   // home slots of every declaration of the good streams, in loop order (parallel), so the serial loop prefetches ahead
   std::vector<uint64_t> gdo(good.size() + 1, 0); for (size_t i = 0; i < good.size(); i++) gdo[i + 1] = gdo[i] + streams[good[i]].decls.size();
-  std::vector<uint32_t> sh(ndecl);
-  pfor(good.size(), T, 1024, [&](size_t i, int) { const auto& dl = streams[good[i]].decls; for (size_t j = 0; j < dl.size(); j++) sh[gdo[i] + j] = uint32_t(sk(dl[j]) & seen.mask); });
-  size_t u = 0;  // position in sh
+  // Positions u = the declarations of the good streams in loop order. A position takes the name's slot when it is the first
+  // of its full name among the positions that reach the slot (not refused by name, no name error); every later one is
+  // compared with that first one. first[u] (that first position) is found per hash partition: each partition is scanned
+  // in loop order by one thread, so it is the serial loop's answer for any T. The decisions are then taken in loop order.
+  std::vector<uint64_t> hv(ndecl); std::vector<uint32_t> psi(ndecl), pk(ndecl), first(ndecl, UINT32_MAX); std::vector<uint8_t> cand(ndecl);
+  pfor(good.size(), T, 1024, [&](size_t i, int) { const size_t k = good[i]; const auto& dl = streams[k].decls;
+    for (size_t j = 0; j < dl.size(); j++) { const size_t u = gdo[i] + j; const DeclTok& d = dtok[k][j];
+      psi[u] = dl[j]; pk[u] = uint32_t(k); cand[u] = !d.refused && !d.err; hv[u] = cand[u] ? uint64_t(sk(dl[j])) : 0; } });
+  {
+    const size_t NPART = std::min<size_t>(256, size_t(std::max(T, 1)) * 4);
+    pfor(NPART, T, 1, [&](size_t p, int) {
+      size_t cnt = 0; for (size_t u = 0; u < ndecl; u++) if (cand[u] && (hv[u] >> 40) % NPART == p) cnt++;
+      SigNameSet loc(cnt, sk);
+      for (size_t u = 0; u < ndecl; u++) { if (!cand[u] || (hv[u] >> 40) % NPART != p) continue;
+        auto& sl = loc.at_slot(psi[u], hv[u] & loc.mask, sk); if (sl.first == SigNameSet::EMPTY) sl = {psi[u], uint32_t(u)}; first[u] = sl.second; }
+    });
+  }
+  std::vector<uint64_t>().swap(hv); std::vector<uint8_t>().swap(cand);
+  // decisions in loop order: merged, refused or kept (tokv: the kept declarations' indices in their stream, per good stream)
+  std::vector<uint32_t> tokv; tokv.reserve(ndecl); std::vector<size_t> toff(good.size() + 1, 0);
+  for (size_t i = 0; i < good.size(); i++) {
+    const size_t k = good[i];
+    for (size_t j = 0; j < streams[k].decls.size(); j++) {
+      const size_t u = gdo[i] + j; const DeclTok& d = dtok[k][j];
+      if (d.refused) continue;  // refused by name above
+      if (d.err) ET[d.err].raise();
+      uint32_t si = psi[u]; const Sig& s = S[si]; const uint32_t f = first[u];
+      if (f != uint32_t(u)) {
+        const Sig& x = S[psi[f]];
+        if (streams[pk[f]].rep == streams[k].rep && x.bits == s.bits && x.left == s.left && x.right == s.right) { merged++; continue; }
+        if (!opt.allow_partial) throw ParseError("plan3: duplicate full name");
+        refusals.push_back({"duplicate full name", si}); continue;
+      }
+      tokv.push_back(uint32_t(j));
+    }
+    toff[i + 1] = tokv.size();
+  }
+  std::vector<uint32_t>().swap(psi); std::vector<uint32_t>().swap(pk); std::vector<uint32_t>().swap(first);
+  // the A/D text and alias heads of each stream from its kept declarations (independent per stream, T threads)
+  std::vector<std::string> ax(good.size());
+  pfor(good.size(), T, 64, [&](size_t i, int) {
+    const size_t k = good[i], b = toff[i], e = toff[i + 1], na = e > b ? e - b - 1 : 0;
+    if (na) { std::string& x = ax[i]; x += "A "; put(x, na); x += '\n';
+      for (size_t q = b + 1; q < e; q++) { x += "D "; put_head(x, streams[k].decls[tokv[q]], dtok[k][tokv[q]]); x += '\n'; } }
+    if (!opt.emit_names && opt.emit_struct) { auto& a = alias_heads[k]; for (size_t q = b + 1; q < e; q++) a.push_back(head_of(streams[k].decls[tokv[q]], dtok[k][tokv[q]])); }
+  });
   // Options::emit_names: the names table, one slot per V / D line in this order (the V line is decls[0], the D lines the
   // kept declarations after the first), from the scope records and each name's dotted parts, as put_head writes them
   plannames::Names& NT = res.names; if (opt.emit_names) NT = plannames::Names();
@@ -3436,33 +3920,13 @@ void build_impl(const uint8_t* data, size_t n, const Options& opt, Result& res) 
     if (NT.first_wide == UINT64_MAX && !(s.bits >= 0 && s.bits <= int64_t(UINT32_MAX) && s.left >= INT32_MIN && s.left <= INT32_MAX && s.right >= INT32_MIN && s.right <= INT32_MAX))
       NT.first_wide = NT.slots();  // (the head text would carry these numbers; the converter refuses them: check_plan says so here)
     NT.slot(n, lf, s.left, s.right, uint32_t(s.bits)); };
-  for (size_t k : good) {
-    std::vector<uint32_t> toks;
-    for (size_t j = 0; j < streams[k].decls.size(); j++, u++) {
-      if (u + 32 < ndecl) seen.prefetch(sh[u + 32]);
-      const DeclTok& d = dtok[k][j];
-      if (d.refused) continue;  // refused by name above
-      if (d.err) ET[d.err].raise();
-      uint32_t si = streams[k].decls[j]; const Sig& s = S[si];
-      auto& sl = seen.at_slot(si, sh[u], sk);
-      if (sl.first != SigNameSet::EMPTY) {
-        const Sig& x = S[sl.first];
-        if (streams[sl.second].rep == streams[k].rep && x.bits == s.bits && x.left == s.left && x.right == s.right) { merged++; continue; }
-        if (!opt.allow_partial) throw ParseError("plan3: duplicate full name");
-        refusals.push_back({"duplicate full name", si}); continue;
-      }
-      sl = {si, uint32_t(k)}; toks.push_back(uint32_t(j));
-    }
-    size_t na = toks.empty() ? 0 : toks.size() - 1;
-    if (na) {
-      xid[k] = uint32_t(xt.size()); xt.emplace_back(); std::string& e = xt.back();
-      e += "A "; put(e, na); e += '\n'; nalias += na;
-      for (size_t q = 1; q < toks.size(); q++) { e += "D "; put_head(e, streams[k].decls[toks[q]], dtok[k][toks[q]]); e += '\n'; }
-    }
-    if (opt.emit_names) { nameSlot(streams[k].decls[0]); for (size_t q = 1; q < toks.size(); q++) nameSlot(streams[k].decls[toks[q]]); NT.off.push_back(NT.slots()); }
-    else if (opt.emit_struct) { auto& a = alias_heads[k]; for (size_t q = 1; q < toks.size(); q++) a.push_back(head_of(streams[k].decls[toks[q]], dtok[k][toks[q]])); }
+  for (size_t i = 0; i < good.size(); i++) {
+    const size_t k = good[i], b = toff[i], e = toff[i + 1];
+    if (e - b > 1) { xid[k] = uint32_t(xt.size()); xt.push_back(std::move(ax[i])); nalias += e - b - 1; }
+    // the names table: trie nodes and strings numbered in first-appearance order (serial)
+    if (opt.emit_names) { nameSlot(streams[k].decls[0]); for (size_t q = b + 1; q < e; q++) nameSlot(streams[k].decls[tokv[q]]); NT.off.push_back(NT.slots()); }
   }
-  std::vector<uint32_t>().swap(sh); std::vector<uint64_t>().swap(gdo);
+  std::vector<std::string>().swap(ax); std::vector<uint32_t>().swap(tokv); std::vector<uint64_t>().swap(gdo);
   rss_mark("plan3_dups");
   std::string doff_text;  // "O <n>" + n R lines, before "E"; empty when the dump was never switched off (plan bytes unchanged)
   if (!doff_recs.empty()) {
@@ -3566,43 +4030,85 @@ void build_impl(const uint8_t* data, size_t n, const Options& opt, Result& res) 
 
   rss_mark("summary");
   // ---- summary
-  res.refusals.clear(); res.refusals.reserve(refusals.size());
-  for (auto& x : refusals) {
-    const Sig& g = S[x.second]; Refusal r{x.first, g.id, sig_full(decl, g)};
-    r.excluded = excluded_sig.count(x.second) > 0;
+  // the rows are independent: filled in place on T threads (row i from refusals[i], so the order is the list's); the names
+  // node of a row's scope adds trie nodes in first-appearance order, so it is taken after, in row order, on this thread
+  res.refusals.clear(); res.refusals.resize(refusals.size());
+  pfor(refusals.size(), T, 1024, [&](size_t i, int) {
+    const auto& x = refusals[i]; const Sig& g = S[x.second]; Refusal& r = res.refusals[i];
+    r.reason = x.first; r.ident = g.id; r.full_name = sig_full(decl, g);
+    r.excluded = excluded_sig.count(x.second) > 0; r.aid = g.aid;
     r.name = g.name; r.bits = g.bits; r.left = g.left; r.right = g.right; r.is_string = is_string(g); r.nonbit = g.bits ? 0 : g.field_id == 16 ? 1 : g.field_id == 20 ? 2 : 0;
     if (opt.refusal_scopes && !decl.scopes.ambiguous[g.scope]) {
       if (!opt.refusal_scope_ids) r.scope = decl.scopes.components(g.scope);
-      else { r.scope_ix = g.scope;  // components from res.scope_recs (moved in at the end)
-        if (opt.emit_names) r.names_node = nodeOfScope(g.scope); }
+      else r.scope_ix = g.scope;  // components from res.scope_recs (moved in at the end)
     }
-    res.refusals.push_back(std::move(r));
+  });
+  if (opt.refusal_scopes && opt.refusal_scope_ids && opt.emit_names)
+    for (size_t i = 0; i < refusals.size(); i++) { const Sig& g = S[refusals[i].second]; if (!decl.scopes.ambiguous[g.scope]) res.refusals[i].names_node = nodeOfScope(g.scope); }
+  // Options::assertions: each assertion declaration's records from its own value ID (assert_records.h); a name whose
+  // records do not read keeps its refusal, with the reason in AsrtOut::why. The plan and the refusal list are unchanged.
+  if (opt.assertions) {
+    AsrtWords W = asrt_words(r);
+    if (fc_arm("aslayout") && W.layout <= 1) W.layout ^= 1;  // red: the other field order
+    res.asrt_words = W.s;
+    for (size_t i = 0; i < res.refusals.size(); i++) {
+      const Refusal& x = res.refusals[i]; if (x.reason != ASSERT_SKIP) continue;
+      AsrtOut a; a.refusal = i; a.id = x.aid;
+      Err e = capture([&] {
+        if (!x.aid || x.aid >= loc.latest.size()) throw ParseError("its value ID is not in the index");
+        uint64_t logical = loc.latest[x.aid];
+        auto f = loc.flagged_ref.find(x.aid);
+        if (f != loc.flagged_ref.end()) { if (f->second.second != 4) throw ParseError("start-time summary flags " + hx(f->second.second) + " (not read)"); logical = f->second.first; }
+        if (logical) asrt_decode(loc, tables, W, logical, a.recs);  // no stream: read, no records (the dump holds none for it)
+      });
+      if (e) { a.why = e.msg; a.recs.clear(); }
+      if (fc_arm("asorder")) std::stable_sort(a.recs.begin(), a.recs.end(), [](const AsrtRec3& p, const AsrtRec3& q) { return p.begin < q.begin; });  // red: records sorted by begin time
+      res.assertions.push_back(std::move(a));
+    }
   }
   res.derived = std::move(derived);
+  // counts and distinct-ID sets per reason, summed / joined over T threads: only totals and set sizes are used, so the
+  // split does not show in the result
   std::map<std::string, uint64_t> by_reason;
-  for (auto& x : refusals) by_reason[x.first]++;
   uint64_t nstring = 0, nreal = 0, nevent = 0, nderived = 0, nlate = 0, nstatic = 0, npkg = 0, nbig = 0, nd8 = 0, nclass = 0, ncinst = 0, ncmem = 0, nchand = 0, ntrans = 0, nflags = 0, ndtype = 0, nassert = 0, nname = 0; std::unordered_set<uint64_t> noindex_ids; std::map<std::string, std::unordered_set<uint64_t>> excl;
-  for (auto& x : res.refusals) {
-    if (x.reason == STRING_SKIP) nstring++;
-    if (x.reason == REAL_SKIP) nreal++;
-    if (x.reason == EVENT_SKIP) nevent++;
-    if (class_reason(x.reason)) nclass++;
-    if (x.reason == CLASS_INST) ncinst++;
-    if (x.reason == CLASS_MEMBER) ncmem++;
-    if (x.reason == CLASS_HANDLE) nchand++;
-    if (x.reason == TRANS_SKIP) ntrans++;
-    if (x.reason == FLAGS_SKIP) nflags++;
-    if (x.reason == DERIVED_SKIP) nderived++;
-    if (x.reason == LATE_SKIP) nlate++;
-    if (x.reason == STATIC_SKIP) nstatic++;
-    if (x.reason == NOINDEX) noindex_ids.insert(x.ident);
-    if (x.excluded) excl[x.reason].insert(x.ident);
-    if (x.reason == PKG_SKIP) npkg++;
-    if (x.reason.compare(0, strlen(DTYPE_SKIP), DTYPE_SKIP) == 0) ndtype++;
-    if (x.reason == ASSERT_SKIP) nassert++;
-    if (x.reason == D8_MULTI) nd8++;
-    if (x.reason == NAME_SHARED || x.reason.compare(0, strlen(NAME_PREFIX) - 6, NAME_PREFIX + 6) == 0) nname++;
-    if (x.reason.compare(0, strlen(BIG_PREFIX), BIG_PREFIX) == 0) nbig++;
+  {
+    enum { C_STRING, C_REAL, C_EVENT, C_CLASS, C_CINST, C_CMEM, C_CHAND, C_TRANS, C_FLAGS, C_DERIVED, C_LATE, C_STATIC, C_PKG, C_DTYPE, C_ASSERT, C_D8, C_NAME, C_BIG, NC };
+    struct Part { uint64_t c[NC] = {}; std::map<std::string, uint64_t> by; std::unordered_set<uint64_t> noindex; std::map<std::string, std::unordered_set<uint64_t>> excl; };
+    std::vector<Part> part(size_t(std::max(T, 1)));
+    pfor(refusals.size(), T, 4096, [&](size_t i, int tid) {
+      Part& P = part[size_t(tid)]; const Refusal& x = res.refusals[i]; uint64_t* c = P.c;
+      P.by[x.reason]++;
+      if (x.reason == STRING_SKIP) c[C_STRING]++;
+      if (x.reason == REAL_SKIP) c[C_REAL]++;
+      if (x.reason == EVENT_SKIP) c[C_EVENT]++;
+      if (class_reason(x.reason)) c[C_CLASS]++;
+      if (x.reason == CLASS_INST) c[C_CINST]++;
+      if (x.reason == CLASS_MEMBER) c[C_CMEM]++;
+      if (x.reason == CLASS_HANDLE) c[C_CHAND]++;
+      if (x.reason == TRANS_SKIP) c[C_TRANS]++;
+      if (x.reason == FLAGS_SKIP) c[C_FLAGS]++;
+      if (x.reason == DERIVED_SKIP) c[C_DERIVED]++;
+      if (x.reason == LATE_SKIP) c[C_LATE]++;
+      if (x.reason == STATIC_SKIP) c[C_STATIC]++;
+      if (x.reason == NOINDEX) P.noindex.insert(x.ident);
+      if (x.excluded) P.excl[x.reason].insert(x.ident);
+      if (x.reason == PKG_SKIP) c[C_PKG]++;
+      if (x.reason.compare(0, strlen(DTYPE_SKIP), DTYPE_SKIP) == 0) c[C_DTYPE]++;
+      if (x.reason == ASSERT_SKIP) c[C_ASSERT]++;
+      if (x.reason == D8_MULTI) c[C_D8]++;
+      if (x.reason == NAME_SHARED || x.reason.compare(0, strlen(NAME_PREFIX) - 6, NAME_PREFIX + 6) == 0) c[C_NAME]++;
+      if (x.reason.compare(0, strlen(BIG_PREFIX), BIG_PREFIX) == 0) c[C_BIG]++;
+    });
+    uint64_t c[NC] = {};
+    for (auto& P : part) {
+      for (int k = 0; k < NC; k++) c[k] += P.c[k];
+      for (auto& kv : P.by) by_reason[kv.first] += kv.second;
+      if (noindex_ids.empty()) noindex_ids.swap(P.noindex); else noindex_ids.insert(P.noindex.begin(), P.noindex.end());
+      for (auto& kv : P.excl) excl[kv.first].insert(kv.second.begin(), kv.second.end());
+    }
+    nstring = c[C_STRING]; nreal = c[C_REAL]; nevent = c[C_EVENT]; nclass = c[C_CLASS]; ncinst = c[C_CINST]; ncmem = c[C_CMEM]; nchand = c[C_CHAND];
+    ntrans = c[C_TRANS]; nflags = c[C_FLAGS]; nderived = c[C_DERIVED]; nlate = c[C_LATE]; nstatic = c[C_STATIC]; npkg = c[C_PKG]; ndtype = c[C_DTYPE];
+    nassert = c[C_ASSERT]; nd8 = c[C_D8]; nname = c[C_NAME]; nbig = c[C_BIG];
   }
   std::vector<std::string> lab;
   if (nd8) lab.push_back("PARTIAL: " + u2s(nd8) + " field-typed vars of an unpacked array or struct type not carried");
@@ -3637,7 +4143,7 @@ void build_impl(const uint8_t* data, size_t n, const Options& opt, Result& res) 
   std::string label = partial; if (!dl.empty()) label += (label.empty() ? "" : "; ") + dl;
   uint64_t n_src_ids = 0;  // distinct value IDs of the non-package declarations (sorted copy, no hash set)
   { std::vector<uint64_t> v; v.reserve(S.size()); for (auto& s : S) if (!s.pkg) v.push_back(s.id);
-    std::sort(v.begin(), v.end()); n_src_ids = uint64_t(std::unique(v.begin(), v.end()) - v.begin()); }
+    psort(v, T); n_src_ids = uint64_t(std::unique(v.begin(), v.end()) - v.begin()); }
   std::string selv = "null";
   if (opt.has_select_ids) { std::unordered_set<uint64_t> u(opt.select_ids.begin(), opt.select_ids.end()); selv = u2s(u.size()); }
   std::vector<std::pair<std::string, std::string>> kv = {
@@ -3645,7 +4151,9 @@ void build_impl(const uint8_t* data, size_t n, const Options& opt, Result& res) 
       {"derived_after_ids", u2s(did.size())}, {"label", jstr(label)}, {"merged_duplicates", u2s(merged)}, {"refused", u2s(refusals.size())},
       {"refused_by_reason", ""}, {"selected_ids", selv}, {"source_declarations", u2s(S.size())}, {"source_ids", u2s(n_src_ids)}, {"streams", u2s(good.size())}};
   { std::vector<uint8_t> refd(S.size(), 0); for (auto& x : refusals) refd[x.second] = 1;
-    for (uint32_t i = 0; i < S.size(); i++) if (!refd[i]) { if (S[i].dtype == 0) n_enum++; else if (S[i].dtype == -2) n_dtund++; } }
+    std::vector<std::array<uint64_t, 2>> pc(size_t(std::max(T, 1)), {0, 0});
+    pfor(S.size(), T, 65536, [&](size_t i, int tid) { if (!refd[i]) { if (S[i].dtype == 0) pc[size_t(tid)][0]++; else if (S[i].dtype == -2) pc[size_t(tid)][1]++; } });
+    for (auto& x : pc) { n_enum += x[0]; n_dtund += x[1]; } }
   if (n_enum || n_dtund) {  // vars of a decoded enum datatype: stored values carried as plain vectors of the enum width (not PARTIAL); only when present
     auto at = std::find_if(kv.begin(), kv.end(), [](const std::pair<std::string, std::string>& x) { return x.first == "label"; });
     std::string note = u2s(n_enum) + " vars of an enum datatype carried as plain vectors: " + ENUM_NOTE;
@@ -3731,6 +4239,85 @@ std::string to_text(const StructPlan& sp, int threads) {
   out += dt;
   out += "E\n";
   return out;
+}
+
+bool id_widths(const uint8_t* data, size_t n, const std::vector<uint64_t>& ids, NamedCache* nc, std::vector<IdWidth>& out, std::string& err) {
+  out.clear();
+  try {
+    if (!n) throw OtherError("empty FSDB source");
+    Raw r{data, n}; NamedCache local; std::unordered_set<std::string> none; std::unordered_set<uint64_t> want(ids.begin(), ids.end());
+    Decl d = native_vars(r, false, false, &none, &want, nc ? nc : &local);
+    std::unordered_map<uint64_t, size_t> at; out.reserve(ids.size());
+    for (uint64_t id : ids) { if (at.count(id)) continue; at[id] = out.size(); IdWidth w; w.id = id; out.push_back(w); }
+    for (auto& sg : d.sig) { if (sg.pkg || !sg.id) continue; auto it = at.find(sg.id); if (it == at.end()) continue;
+      IdWidth& w = out[it->second]; if (!w.declared) { w.declared = true; w.bits = sg.bits; w.left = sg.left; w.right = sg.right; } w.decls++; }
+    return true;
+  } catch (const std::exception& e) { err = e.what(); } catch (...) { err = "unknown error"; }
+  out.clear(); return false;
+}
+
+bool tree_info(const uint8_t* data, size_t n, NamedCache* nc, TreeInfo& out, std::string& err) {
+  out = TreeInfo();
+  try {
+    if (!n) throw OtherError("empty FSDB source");
+    Raw r{data, n}; NamedCache local; NamedCache* c = nc ? nc : &local; std::unordered_set<std::string> none;
+    const Header H = read_header(r); out.scale = scale_exponent(H.scale); out.tmin = H.min_ticks; out.tmax = H.max_ticks;
+    Decl d = native_vars(r, false, false, &none, nullptr, c);  // no scope asked: the scope tree and the record skim only
+    const size_t S = d.scopes.tab.size(); out.parent.resize(S); out.comp.resize(S);
+    for (size_t i = 0; i < S; i++) { out.parent[i] = d.scopes.tab.parent(uint32_t(i)); out.comp[i] = std::string(d.scopes.tab.comp(uint32_t(i))); }
+    for (auto& k : c->dir) if (k.ok) out.records += k.end.cnt;
+    return true;
+  } catch (const std::exception& e) { err = e.what(); } catch (...) { err = "unknown error"; }
+  out = TreeInfo(); return false;
+}
+
+void prefetch_links(const uint8_t* data, size_t n, NamedCache* nc) {
+  if (!nc || nc->links || !n) return;
+  try { Raw r{data, n}; const Header H = read_header(r); nc->links = std::make_shared<portlinks::Result>(portlinks::decode(data, n, H.section)); }
+  catch (...) {}  // the plan decodes them itself and reports
+}
+
+bool ord_scope(NamedCache* nc, uint64_t ord, std::string& scope, std::string& err) {
+  scope.clear();
+  if (!nc || !nc->names || nc->dir.empty()) { err = "ord_scope: no scope tree cached"; return false; }
+  const ScopeTab& tab = *static_cast<const ScopeTab*>(nc->names.get());
+  uint64_t base = 0; size_t k = 0; for (; k < nc->dir.size(); k++) { const SkimCache& q = nc->dir[k]; if (!q.ok) continue; if (ord < base + q.end.cnt) break; base += q.end.cnt; }
+  if (k == nc->dir.size()) {  // a name a scope record declares: ord = records + the scope record's index
+    if (ord - base >= tab.rnid.size()) { err = "ord_scope: scope record out of range"; return false; }
+    scope = tab.full(tab.rnid[size_t(ord - base)]); return true; }
+  const SkimCache& c = nc->dir[k]; const uint64_t loc = ord - base;
+  if (c.link_cnt.size() != c.link_scope.size()) { err = "ord_scope: the record ordinals of the scope links were not recorded"; return false; }
+  // the scope link with the greatest record ordinal at or before this record (links sorted by offset, so by ordinal)
+  size_t lo = 0, hi = c.link_cnt.size(); while (lo < hi) { size_t m = (lo + hi) / 2; if (c.link_cnt[m] <= loc) lo = m + 1; else hi = m; }
+  if (!lo) { err = "ord_scope: no scope link before this record"; return false; }
+  scope = tab.full(c.link_scope[lo - 1]); return true;
+}
+
+bool scope_decls(const uint8_t* data, size_t n, NamedCache* nc, const std::vector<std::string>& scopes, std::vector<std::vector<ScopeDecl>>& out, std::string& err) {
+  out.assign(scopes.size(), {});
+  try {
+    if (!n) throw OtherError("empty FSDB source");
+    Raw r{data, n}; NamedCache local; std::unordered_set<std::string> want(scopes.begin(), scopes.end());
+    NamedCache* c = nc ? nc : &local; c->lend = true; Decl d;
+    try { d = native_vars(r, false, false, &want, nullptr, c); } catch (...) { c->lend = false; if (c->tree && static_cast<TreeSnap*>(c->tree.get())->lent) c->tree.reset(); throw; }
+    c->lend = false;
+    // the scope table lent by the cache goes back (names the pass added after the directories, packages and class
+    // instances, rolled back first), once the declarations below have their scope names
+    struct GiveBack { NamedCache* c; Decl& d; ~GiveBack() { TreeSnap* t = c->tree ? static_cast<TreeSnap*>(c->tree.get()) : nullptr; if (!t || !t->lent) return;
+      if (d.scopes.parent.size() != t->at.recs || d.scopes.first.size() != t->at.names) d.scopes.rollback(t->at);
+      t->tab = std::move(d.scopes); t->lent = false; } } give{c, d};
+    std::unordered_map<std::string, size_t> at; for (size_t i = 0; i < scopes.size(); i++) at.emplace(scopes[i], i);
+    std::unordered_map<uint32_t, size_t> by;  // scope name id -> asked index
+    for (auto& sg : d.sig) {
+      auto b = by.find(sg.scope); size_t k;
+      if (b != by.end()) k = b->second; else { auto a = at.find(d.scopes.full(sg.scope)); k = a == at.end() ? SIZE_MAX : a->second; by.emplace(sg.scope, k); }
+      if (k == SIZE_MAX) continue;
+      ScopeDecl x; x.ord = sg.ord; x.name = sg.name; x.id = sg.id; x.bits = sg.bits; x.left = sg.left; x.right = sg.right; x.tag = sg.vtag;
+      x.kind = sg.pkg || !sg.id ? 4 : sg.bits ? 0 : sg.field_id == 16 ? 1 : sg.field_id == 19 ? 2 : sg.field_id == 20 ? 3 : 4;
+      if (sg.why) x.why = sg.why; out[k].push_back(std::move(x)); }
+    return true;
+  } catch (const std::exception& e) { err = e.what(); } catch (...) { err = "unknown error"; }
+  out.clear(); return false;
 }
 
 bool build(const uint8_t* data, size_t n, const Options& opt, Result& out, std::string& err) {

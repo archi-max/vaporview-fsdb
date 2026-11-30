@@ -46,17 +46,25 @@ cp "$Z/zlib.h" "$Z/zconf.h" "$WORK/zinst/include/"
 
 # 3. the helper, through its own build.sh with zig as CC/CXX (zig links libc++ statically)
 # (no debug info; the final link strips symbols: a link is any call without -c)
+# (zig reads -march=x86-64-v3 as CPU "x86": the wrappers pass it as -mcpu=x86_64_v3; build.sh still sees -march in
+#  OPT, which is what turns its CPU check on)
 cat > "$WORK/cxx" <<EOF
 #!/bin/sh
 S=-s; for a in "\$@"; do [ "\$a" = -c ] && S=; done
+for a in "\$@"; do shift; [ "\$a" = -march=x86-64-v3 ] && a=-mcpu=x86_64_v3; set -- "\$@" "\$a"; done
 exec "$ZIG" c++ -target $ZT -g0 \$S -I"$WORK/zinst/include" -L"$WORK/zinst/lib" "\$@"
 EOF
 cat > "$WORK/cc" <<EOF
 #!/bin/sh
+for a in "\$@"; do shift; [ "\$a" = -march=x86-64-v3 ] && a=-mcpu=x86_64_v3; set -- "\$@" "\$a"; done
 exec "$ZIG" cc -target $ZT -I"$WORK/zinst/include" "\$@"
 EOF
 chmod +x "$WORK/cxx" "$WORK/cc"
-CXX="$WORK/cxx" CC="$WORK/cc" sh "$WORK/src/helper/build.sh" "$WORK/out" > "$WORK/build.log" 2>&1 || { tail -40 "$WORK/build.log"; exit 5; }
+# helper/build.sh picks its optimisation flags from the BUILD host (uname), not the target: a cross build names them.
+# x64: -O3 -march=x86-64-v3 + the helper's start-up CPU check (exit 3 + one line on an older CPU); arm64: -O2.
+# (0.1.3, WCZ 00fcf097 on; an older tree ignores OPT.) WISP_OPT overrides.
+case "$ARCH" in x64) WOPT=${WISP_OPT:-"-O3 -march=x86-64-v3"} ;; *) WOPT=${WISP_OPT:--O2} ;; esac
+OPT="$WOPT" CXX="$WORK/cxx" CC="$WORK/cc" sh "$WORK/src/helper/build.sh" "$WORK/out" > "$WORK/build.log" 2>&1 || { tail -40 "$WORK/build.log"; exit 5; }
 cp "$WORK/out/wisp-helper" "$OUT/wisp-helper"
 # licence texts from the exact tree that was built (for THIRD-PARTY-NOTICES)
 mkdir -p "$OUT/licences"; for f in LICENSE NOTICE helper/NOTICE helper/lib/third_party/zstd/LICENSE; do
@@ -66,7 +74,7 @@ BID=$(sed -n 's/^build id //p' "$WORK/build.log")
 cat > "$OUT/wisp-helper.buildinfo" <<EOF
 source: wisp-helper/ (files sha256 $TREE)
 build-id: $BID
-target: $ZT (glibc floor $WISP_GLIBC), libc++ and zlib $ZLIB_VERSION static
+target: $ZT (glibc floor $WISP_GLIBC), libc++ and zlib $ZLIB_VERSION static, flags $WOPT
 toolchain: zig $("$ZIG" version)
 EOF
 cat "$OUT/wisp-helper.buildinfo"

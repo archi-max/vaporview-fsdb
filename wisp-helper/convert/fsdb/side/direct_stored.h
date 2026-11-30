@@ -41,9 +41,8 @@ struct DirectFile {
   explicit DirectFile(sigread::File &file) : f(&file) { names(); }
  private:
   void names() {
-    static const std::regex RG("\\[-?\\d+:-?\\d+\\]$");
     auto full = [&](const std::vector<std::string> &sc, const std::string &nm) {
-      std::string s; for (auto &c : sc) s += c + "."; return s + std::regex_replace(nm, RG, ""); };
+      std::string s; for (auto &c : sc) s += c + "."; return s + drop_range(nm); };
     const auto &vs = f->vars();
     if (const sigread::Names *N = f->names()) {  // a compact open: the names are in its table (var k: slots off[k] .. off[k + 1])
       for (size_t k = 0; k < vs.size(); k++)
@@ -105,6 +104,131 @@ struct DirectStored final : LeafSource {
   }
   void dropCache() override { cache.clear(); bytes = 0; }
   uint64_t cachedBytes() const override { return bytes; }
+};
+
+// the dump's own second open (no port links), made once on first use and shared by the readers below that need it: the
+// internal carriers planned as streams (sigread LinkOptions::carrier_streams) and/or the stored-prefix streams kept
+// (LinkOptions::keep_derived). The two options add streams independently, so one open serves both readers; each reader
+// keeps its own id/name tables and row cache. With named set (the carrier IDs of the planner's --carriers list and the
+// prefix names), the open plans only the scopes that declare them (sigread open_named) instead of the whole file.
+struct DumpOpen {
+  std::string path; bool carriers, prefix; std::once_flag once; std::unique_ptr<sigread::File> f; std::string err;
+  bool named = false; std::vector<uint64_t> ids; std::vector<std::string> names;   // set before the first get()
+  DumpOpen(std::string p, bool c, bool pr) : path(std::move(p)), carriers(c), prefix(pr) {}
+  sigread::File *get(std::string &e) {
+    std::call_once(once, [&] { sigread::LinkOptions lo; lo.port_links = false; lo.full_scope = false; lo.carrier_streams = carriers; lo.keep_derived = prefix;
+      if (named) { std::vector<std::pair<std::string, std::string>> fb; f = sigread::File::open_named(path, names, err, fb, 0, 1, lo, ids); }
+      else f = sigread::File::open_lazy(path, err, 0, 1, lo); });
+    e = err; return f.get(); }
+};
+
+// internal carriers: IDs the dump declares as not-listed items (no public name; the planner's --carriers rows). The
+// converted file holds no stream for them, so a stored node on one is read here: the dump opened once, on first use, with
+// the carriers planned as streams (sigread LinkOptions::carrier_streams, no port links), each stream checked with the
+// converter's per-stream rules (a refused one gives its reason, refused by name), then read whole with the stored-only
+// file's rules (rows at one time settle to the last, MSB-first 0/1/x/z text at the declared width). Nothing is declared in
+// the output: only the names computed from these nodes gain values.
+struct CarrierStreams {
+  std::shared_ptr<DumpOpen> d; std::once_flag once; sigread::File *f = nullptr; std::string openErr; std::unordered_map<uint64_t, uint32_t> bits;
+  std::mutex mu; struct R { std::string err; std::shared_ptr<const Hist> h; }; std::unordered_map<uint64_t, R> cache;
+  size_t reads = 0, refused = 0, none = 0; uint64_t bytes = 0;
+  // IDs never read as a carrier: those with a name, or that names resolve to, in the planner's list. A whole-file open plans
+  // no carrier for them (the named stream holds it); an open of the carrier IDs alone may, where that name is not planned
+  std::function<bool(uint64_t)> skip;
+  explicit CarrierStreams(std::string p) : d(std::make_shared<DumpOpen>(std::move(p), true, false)) {}
+  explicit CarrierStreams(std::shared_ptr<DumpOpen> o) : d(std::move(o)) {}
+  std::shared_ptr<const Hist> rows(uint64_t id, std::string &err) {
+    std::call_once(once, [&] { f = d->get(openErr);
+      // on an open shared with the prefix reader (keep_derived) a reader-computed carrier is planned for its stored prefix
+      // only: it is left out, as the carriers-only open refuses it, so its prefix is never read as its whole history
+      std::unordered_set<uint64_t> pre; if (f && d->prefix) pre.insert(f->derived_ids().begin(), f->derived_ids().end());
+      const sigread::Names *N = f ? f->names() : nullptr;   // (a named open: the names as slots)
+      if (f) for (size_t k = 0; k < f->vars().size(); k++) { const auto &v = f->vars()[k]; const std::string &nm = N ? N->str[N->leaf[N->off[k]]] : v.name;
+        if (nm.rfind("$carrier_id_", 0) == 0 && !pre.count(v.id) && !(skip && skip(v.id))) bits.emplace(v.id, v.bits); } });
+    std::lock_guard<std::mutex> g(mu); auto c = cache.find(id); if (c != cache.end()) { err = c->second.err; return c->second.h; }
+    R r; auto b = bits.find(id);
+    if (!f) r.err = "internal carrier " + std::to_string(id) + ": the dump's own read failed: " + openErr;
+    else if (b != bits.end()) { std::string why, e; const uint32_t w = b->second;
+      if (!f->stream_refusal(id, why, e)) r.err = "internal carrier " + std::to_string(id) + ": " + e;
+      else if (!why.empty()) r.err = "internal carrier stream refused: " + why;
+      else { auto h = std::make_shared<Hist>(); std::vector<uint8_t> codes; std::string val(w, 'x'); static const char kC[4] = {'0', '1', 'x', 'z'};
+        if (!f->changes_planes(id, 0, UINT64_MAX, [&](uint64_t t, const uint8_t *p, size_t len) {
+              sigread::codes_from_planes(p, len, w, codes); for (uint32_t j = 0; j < w; j++) val[j] = kC[codes[j] & 3];
+              if (!h->empty() && h->time(h->size() - 1) == t) h->setLast(val); else h->push(t, val); }, e, false))
+          r.err = "internal carrier " + std::to_string(id) + ": " + e;
+        else if (!h->empty()) { h->shrink(); r.h = h; bytes += h->bytes(); } } }
+    if (!r.err.empty()) refused++; else if (r.h) reads++; else none++;
+    cache.emplace(id, r); err = r.err; return r.h; }
+};
+
+// effective rule: the dump's streams that start after the dump start, read whole (derive_side --outside-writes=effective, the
+// helper's "outsideWrites": "effective"). The plan is the plain one (no port links) with those streams planned
+// (sigread LinkOptions::keep_late); each stream is first checked with the converter's per-stream rules, and its rows are
+// read unchecked only when the one rule that refuses it is the late start (any other refusal is given back by name).
+struct LateStreams {
+  std::unique_ptr<sigread::File> f; std::unordered_map<std::string, std::pair<uint64_t, uint32_t>> var;   // full name (range removed) -> id, bits
+  std::mutex mu; struct R { std::string err; std::shared_ptr<const Hist> h; }; std::unordered_map<std::string, R> cache;
+  static constexpr const char *LATE = "stored history starts after the dump start (first stored change after the dump start)";
+  bool open(const std::string &path, std::string &err) {
+    sigread::LinkOptions lo; lo.port_links = false; lo.full_scope = false; lo.keep_late = true;
+    f = sigread::File::open_lazy(path, err, 0, 1, lo); if (!f) return false;
+    auto full = [](const std::vector<std::string> &sc, const std::string &nm) { std::string t; for (auto &c : sc) t += c + "."; return strip_name(t + nm); };
+    for (auto &v : f->vars()) { var.emplace(full(v.scope, v.name), std::make_pair(v.id, v.bits)); for (auto &a : v.aliases) var.emplace(full(a.scope, a.name), std::make_pair(v.id, v.bits)); }
+    return true; }
+  // the same for the given ids only: the dump planned for the scopes that declare them (sigread open_named by value ID),
+  // not the whole file (the helper's first computed request); a name outside those scopes is not found (refused by name)
+  bool open(const std::string &path, std::string &err, const std::vector<uint64_t> &ids) {
+    sigread::LinkOptions lo; lo.port_links = false; lo.full_scope = false; lo.keep_late = true; std::vector<std::pair<std::string, std::string>> fb;
+    f = sigread::File::open_named(path, {}, err, fb, 0, 1, lo, ids); if (!f) return false;
+    const sigread::Names *N = f->names(); const auto &vs = f->vars(); if (!N) { err = "named open without a names table"; return false; }
+    for (size_t k = 0; k < vs.size(); k++) for (uint64_t sl = N->off[k]; sl < N->off[k + 1]; sl++) var.emplace(strip_name(N->full(sl)), std::make_pair(vs[k].id, vs[k].bits));
+    return true; }
+  std::shared_ptr<const Hist> rows(const std::string &name, std::string &err) {
+    std::lock_guard<std::mutex> g(mu); auto c = cache.find(name); if (c != cache.end()) { err = c->second.err; return c->second.h; }
+    R r; auto v = var.find(name);
+    if (!f || v == var.end()) r.err = "stream starting after the dump start: " + name + " is not in the dump's own name table";
+    else { std::string why, e; const uint32_t w = v->second.second;
+      if (!f->stream_refusal(v->second.first, why, e)) r.err = "stream starting after the dump start: " + name + ": " + e;
+      else if (why != LATE) r.err = "stream of " + name + " refused: " + (why.empty() ? std::string("it does not start after the dump start") : why);
+      else { auto h = std::make_shared<Hist>(); std::vector<uint8_t> codes; std::string val(w, 'x'); static const char kC[4] = {'0', '1', 'x', 'z'};
+        if (!f->changes_planes(v->second.first, 0, UINT64_MAX, [&](uint64_t t, const uint8_t *p, size_t len) {
+              sigread::codes_from_planes(p, len, w, codes); for (uint32_t j = 0; j < w; j++) val[j] = kC[codes[j] & 3];
+              if (!h->empty() && h->time(h->size() - 1) == t) h->setLast(val); else h->push(t, val); }, e, false))
+          r.err = "stream starting after the dump start: " + name + ": " + e;
+        else if (h->empty()) r.err = "stream starting after the dump start: " + name + " has no rows";
+        else { h->shrink(); r.h = h; } } }
+    cache.emplace(name, r); err = r.err; return r.h; }
+};
+
+// streams the dump stores only as a prefix (the planner's "reader-computed after the stored prefix" names): the stored
+// prefix read from the dump itself (sigread LinkOptions::keep_derived, no port links), each stream checked with the
+// converter's per-stream rules first. derive_side compares it with the node computed from its records (the prefix gate).
+struct PrefixStreams {
+  std::shared_ptr<DumpOpen> d; std::once_flag once; sigread::File *f = nullptr; std::string openErr;
+  std::unordered_map<std::string, std::pair<uint64_t, uint32_t>> var;   // full name (range removed) -> id, bits
+  std::mutex mu; struct R { std::string err; std::shared_ptr<const Hist> h; }; std::unordered_map<std::string, R> cache;
+  explicit PrefixStreams(std::string p) : d(std::make_shared<DumpOpen>(std::move(p), false, true)) {}
+  explicit PrefixStreams(std::shared_ptr<DumpOpen> o) : d(std::move(o)) {}
+  std::shared_ptr<const Hist> rows(const std::string &name, std::string &err) {
+    std::call_once(once, [&] { f = d->get(openErr); if (!f) return;
+      auto full = [](const std::vector<std::string> &sc, const std::string &nm) { std::string t; for (auto &c : sc) t += c + "."; return strip_name(t + nm); };
+      const sigread::Names *N = f->names(); const auto &vs = f->vars();   // (a named open: the names as slots)
+      if (N) { for (size_t k = 0; k < vs.size(); k++) for (uint64_t sl = N->off[k]; sl < N->off[k + 1]; sl++) var.emplace(strip_name(N->full(sl)), std::make_pair(vs[k].id, vs[k].bits)); }
+      else for (auto &v : vs) { var.emplace(full(v.scope, v.name), std::make_pair(v.id, v.bits)); for (auto &a : v.aliases) var.emplace(full(a.scope, a.name), std::make_pair(v.id, v.bits)); } });
+    std::lock_guard<std::mutex> g(mu); auto c = cache.find(name); if (c != cache.end()) { err = c->second.err; return c->second.h; }
+    R r; auto v = f ? var.find(name) : var.end();
+    if (!f) r.err = "stored prefix of " + name + ": the dump's own read failed: " + openErr;
+    else if (v == var.end()) r.err = "stored prefix of " + name + ": not in the dump's own name table";
+    else { std::string why, e; const uint32_t w = v->second.second;
+      if (!f->stream_refusal(v->second.first, why, e)) r.err = "stored prefix of " + name + ": " + e;
+      else if (!why.empty()) r.err = "stored prefix of " + name + " refused: " + why;
+      else { auto h = std::make_shared<Hist>(); std::vector<uint8_t> codes; std::string val(w, 'x'); static const char kC[4] = {'0', '1', 'x', 'z'};
+        if (!f->changes_planes(v->second.first, 0, UINT64_MAX, [&](uint64_t t, const uint8_t *p, size_t len) {
+              sigread::codes_from_planes(p, len, w, codes); for (uint32_t j = 0; j < w; j++) val[j] = kC[codes[j] & 3];
+              if (!h->empty() && h->time(h->size() - 1) == t) h->setLast(val); else h->push(t, val); }, e, false))
+          r.err = "stored prefix of " + name + ": " + e;
+        else { h->shrink(); r.h = h; } } }
+    cache.emplace(name, r); err = r.err; return r.h; }
 };
 
 }  // namespace dblk

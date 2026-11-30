@@ -21,7 +21,7 @@
 #include <thread>
 #define WCZ_ROWS_ALLOC BigAlloc  // (blocksrc.cpp.inc: large decoded rows mmap'd, given back with munmap)
 #include <zstd.h>
-#include "wcz_seg.h"
+#include "wcz_asrt.h"
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -243,6 +243,12 @@ static bool srcStillOk(int64_t id, std::string &err) {
   if (g_f.direct) { SrcSig g; return dsrc::sig(i, g, err); }
   return g_f.rd.checkSignal(i, err);
 }
+static uint64_t srcTEnd() { return wczsrc::g_f.direct ? dsrc::tEnd() : UINT64_MAX; }
+static void srcNoteCount(int64_t id, uint64_t n) {
+  using namespace wczsrc;
+  uint32_t i; std::string err;
+  if (g_f.direct && sigOf(id, i, err)) dsrc::noteCount(i, n);
+}
 static uint64_t srcBlockT0(int64_t id, uint32_t b) {
   using namespace wczsrc;
   uint32_t i;
@@ -423,14 +429,16 @@ static File::Span varsOf(uint32_t s) {
 }
 }  // namespace wczsrc
 
-// openFile(file, outsideWrites?): maps and opens a complete WCZ1 file (the name is the reader's; any WCZ1 file), or an
-// FSDB file in place; outsideWrites "none" (FSDB only): its computed names get signals (window_compute.cpp.inc).
+// openFile(file, outsideWrites?, computedRoutes?): maps and opens a complete WCZ1 file (the name is the reader's; any WCZ1 file), or an
+// FSDB file in place; outsideWrites "none" or "effective" (FSDB only): its computed names get signals (window_compute.cpp.inc).
 static void wczOpen(const Napi::CallbackInfo &info) {
   using namespace wczsrc;
   Napi::Env env = info.Env();
   if (!wargs::count(env, info, 1) || !wargs::str(env, info[0])) return;
   const std::string file = info[0].As<Napi::String>().Utf8Value();
-  const bool outsideNone = info.Length() > 1 && info[1].IsString() && info[1].As<Napi::String>().Utf8Value() == "none";
+  const std::string owArg = info.Length() > 1 && info[1].IsString() ? info[1].As<Napi::String>().Utf8Value() : std::string();
+  const int outsideNone = owArg == "none" ? 1 : owArg == "effective" ? 2 : 0;   // 2: the effective rule (window_compute.cpp.inc)
+  const bool routes = !(info.Length() > 2 && info[2].IsBoolean() && !info[2].As<Napi::Boolean>().Value());   // false: the three routes off (window_compute.cpp.inc)
   closeFile();
   for (auto &kv : g_store) delete kv.second;  // (the previous file's stores: as cacheFree())
   g_store.clear();
@@ -452,7 +460,7 @@ static void wczOpen(const Napi::CallbackInfo &info) {
   std::string err;
   if (dsrc::isPlanFile(g_f.map, g_f.size)) {  // read in place: the plan and the dictionary only, no values
     munmap((void *)g_f.map, g_f.size); g_f.map = nullptr; g_f.size = 0;
-    if (!dsrc::open(file, err, outsideNone)) { bad(err); return; }
+    if (!dsrc::open(file, err, outsideNone, routes)) { bad(err); return; }
     g_f.direct = true;
   } else if (g_f.size < wcz::FHDR) { bad("not a WCZ1 file (too small)"); return; }  // (checked after the FSDB header: a short FSDB file goes to the direct path)
   else {
@@ -710,6 +718,7 @@ static Napi::Value wczCheckNow(const Napi::CallbackInfo &info) {
   o.Set("lazy", Napi::Boolean::New(env, lz)); o.Set("state", Napi::Number::New(env, lz ? dsrc::checkNow() : 1));
   if (lz) o.Set("refusedMs", Napi::Number::New(env, dsrc::refusedAfterMs()));
   o.Set("idleMs", Napi::Number::New(env, lz ? dsrc::verifyIdleMs() : -1));
+  o.Set("afterReply", Napi::Boolean::New(env, lz && dsrc::verifyAfterReply()));  // (WISP_VERIFY_START reply: not started yet)
   return o;
 }
 // verifyStart() -> bool: a deferred whole-file check (WISP_VERIFY_START) starts now in the background; false if none
@@ -720,6 +729,8 @@ static Napi::Value wczVerifyStart(const Napi::CallbackInfo &info) {
 }
 // the helper's main registers the function that writes the withdrawal line (same binary, C linkage)
 extern "C" void wisp_set_refuse_hook(dsrc::wisp_refuse_fn f) { dsrc::g_onRefuse = f; }
+// and the line that withdraws one signal's served rows when the background check refuses its stream
+extern "C" void wisp_set_sigrefuse_hook(dsrc::wisp_sigrefuse_fn f) { dsrc::g_onSigRefuse = f; }
 // "" while no META page of the open WCZ file has failed its check, else the damage message every later successful reply carries
 // (valid until the next call; called by the core's request loop between requests)
 extern "C" const char *wisp_meta_damage() {
@@ -752,17 +763,21 @@ static Napi::Value wczSourceInfo(const Napi::CallbackInfo &info) {
       o.Set("checkCpuMs", Napi::Number::New(env, v.cpuMs)); o.Set("checkThreads", Napi::Number::New(env, v.threads));
       o.Set("checkPageDrops", Napi::Number::New(env, (double)dsrc::g_vpageDrops.load()));
       o.Set("memoryGiveBacks", Napi::Number::New(env, (double)dsrc::g_giveBacks.load()));  // freed memory returned to the OS (open, check, each computed window)
-      o.Set("checkStart", Napi::String::New(env, dsrc::verifyStartName()));  // WISP_VERIFY_START: open, idle or request
+      o.Set("checkStart", Napi::String::New(env, dsrc::verifyStartName()));  // WISP_VERIFY_START: reply, open, idle or request
       o.Set("portLinks", Napi::Boolean::New(env, dsrc::portLinks())); o.Set("fullScope", Napi::Boolean::New(env, dsrc::fullScope()));  // the open's link options (WISP_PORT_LINKS, WISP_FULL_SCOPE, WISP_FORCE_LOG)
       o.Set("forceLog", Napi::Boolean::New(env, dsrc::forceLog()));
 #ifdef WISP_DIRECT
       if (dsrc::g_cOn) {  // computed signals: count, the per-open build (ms; its reason if none is computed) and the requests
         Napi::Object cc = Napi::Object::New(env);
-        cc.Set("signals", Napi::Number::New(env, dsrc::nComputed())); cc.Set("firstId", Napi::Number::New(env, dsrc::nStoredTyped() + 1)); cc.Set("built", Napi::Boolean::New(env, (bool)dsrc::g_cx));
+        cc.Set("signals", Napi::Number::New(env, dsrc::nComputed())); cc.Set("firstId", Napi::Number::New(env, dsrc::nStoredTyped() + 1)); cc.Set("built", Napi::Boolean::New(env, (bool)dsrc::g_cx)); cc.Set("routes", Napi::Boolean::New(env, dsrc::g_cRoutes));
         cc.Set("buildMs", Napi::Number::New(env, dsrc::g_cxMs)); if (!dsrc::g_cxErr.empty()) cc.Set("refused", Napi::String::New(env, dsrc::g_cxErr));
         cc.Set("requests", Napi::Number::New(env, (double)dsrc::g_cst.requests)); cc.Set("names", Napi::Number::New(env, (double)dsrc::g_cst.names));
         cc.Set("ok", Napi::Number::New(env, (double)dsrc::g_cst.ok)); cc.Set("refusedNames", Napi::Number::New(env, (double)dsrc::g_cst.refused));
         cc.Set("rows", Napi::Number::New(env, (double)dsrc::g_cst.rows)); cc.Set("memoryDrops", Napi::Number::New(env, (double)dsrc::g_cst.drops));
+        cc.Set("releases", Napi::Number::New(env, (double)dsrc::g_cst.releases));
+        cc.Set("stripMismatches", Napi::Number::New(env, (double)dsrc::g_stripBad));
+        cc.Set("ownStreams", Napi::String::New(env, !dsrc::g_cx ? "-" : dsrc::g_cst.ownFromOpen ? "open" : "pass"));
+        cc.Set("reusedRuns", Napi::Number::New(env, (double)dsrc::g_cst.reused)); cc.Set("leafScanned", Napi::Number::New(env, (double)dsrc::g_cst.leafScanned));
         cc.Set("lastMs", Napi::Number::New(env, dsrc::g_cst.lastMs)); cc.Set("lastBuildMs", Napi::Number::New(env, dsrc::g_cst.lastParseMs));
         o.Set("computed", cc);
       }
@@ -858,7 +873,8 @@ static Napi::Value wczVerifyFile(const Napi::CallbackInfo &info) {
   const auto t0 = std::chrono::steady_clock::now(); std::string err; bool ok = false;
   if (!g_f.open) err = "no file open";
   else if (g_f.direct) { err = dsrc::verifyNow(); ok = err.empty(); }
-  else { uint64_t n = 0; ok = ensureCtx(err) && g_f.rd.verify(g_zd, err, &n); }
+  else { uint64_t n = 0; ok = ensureCtx(err) && g_f.rd.verify(g_zd, err, &n);
+    if (ok) { wcz::AsrtSection as; ok = as.load(g_f.rd, err) && as.verifyAll(err); } }  // (the assertion records segment, when present)
   o.Set("ok", Napi::Boolean::New(env, ok)); if (!ok) o.Set("error", Napi::String::New(env, err));
   o.Set("ms", Napi::Number::New(env, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count()));
   return o;
@@ -877,6 +893,15 @@ static Napi::Value wczComputedPrepare(const Napi::CallbackInfo &info) {
 #endif
   return env.Undefined();
 }
+// computedRelease() -> true when the built computed structures were dropped (memory pressure; rebuilt on the next
+// computed request)
+static Napi::Value wczComputedRelease(const Napi::CallbackInfo &info) {
+  bool r = false;
+#ifdef WISP_DIRECT
+  r = dsrc::computedRelease();
+#endif
+  return Napi::Boolean::New(info.Env(), r);
+}
 // computedDone(): the window request is answered; its computed rows are dropped
 static Napi::Value wczComputedDone(const Napi::CallbackInfo &info) {
 #ifdef WISP_DIRECT
@@ -884,9 +909,40 @@ static Napi::Value wczComputedDone(const Napi::CallbackInfo &info) {
 #endif
   return info.Env().Undefined();
 }
+// assertionRecords(netlistId, t0, t1) -> JSON text {"words":[...],"records":[[time,begin,word],...]}: the var's records of the
+// assertion records segment (spec/ext/assertion-records.md) in stored order; with t0 <= t1 (both >= 0) only those whose
+// [begin, time] touches [t0, t1]. Throws with the reason (no segment, no entry for the var, a broken segment).
+static Napi::Value wczAssertionRecords(const Napi::CallbackInfo &info) {
+  using namespace wczsrc;
+  Napi::Env env = info.Env();
+  if (!wargs::count(env, info, 3) || !wargs::num(env, info[0]) || !g_f.open) return env.Undefined();
+  auto bad = [&](const std::string &m) { Napi::Error::New(env, m).ThrowAsJavaScriptException(); return env.Undefined(); };
+  if (g_f.direct) return bad("assertion records: an FSDB file read directly has none here; convert it to WCZ");
+  const double id = info[0].As<Napi::Number>().DoubleValue(), a = info[1].As<Napi::Number>().DoubleValue(), b = info[2].As<Napi::Number>().DoubleValue();
+  const wcz::Dict &d = dictOf(); const double nsc = (double)d.scopes.size();
+  if (!(id >= nsc) || id != std::floor(id) || id - nsc >= (double)d.vars.size()) return bad("assertion records: no such var");
+  const uint32_t v = (uint32_t)(id - nsc);
+  wcz::AsrtSection as; std::string err;
+  if (!as.load(g_f.rd, err)) return bad(err);
+  if (!as.present()) return bad("assertion records: this file has none" + (as.ignored().empty() ? std::string() : " used (" + as.ignored() + ")"));
+  std::vector<wcz::AsrtRec> recs;
+  const bool win = a >= 0 && b >= 0;
+  if (win && !(a <= b)) return bad("assertion records: t0 after t1");
+  if (!(win ? as.window(v, (uint64_t)a, (uint64_t)b, recs, err) : as.records(v, recs, err))) return bad(err);
+  std::string o = "{\"words\":[";
+  for (size_t k = 0; k < as.words().size(); k++) { if (k) o += ','; o += '"';
+    for (unsigned char c : as.words()[k]) { if (c == '"' || c == '\\') { o += '\\'; o += (char)c; } else if (c < 0x20) { char u[8]; snprintf(u, sizeof u, "\\u%04x", c); o += u; } else o += (char)c; }
+    o += '"'; }
+  o += "],\"records\":[";
+  for (size_t k = 0; k < recs.size(); k++) { if (k) o += ','; o += '[' + std::to_string(recs[k].time) + ',' + std::to_string(recs[k].begin) + ',' + std::to_string(recs[k].word) + ']'; }
+  o += "]}";
+  return Napi::String::New(env, o);
+}
 static void wczExports(Napi::Env env, Napi::Object exports) {
+  exports.Set("assertionRecords", Napi::Function::New(env, wczAssertionRecords));
   exports.Set("computedPrepare", Napi::Function::New(env, wczComputedPrepare));
   exports.Set("computedDone", Napi::Function::New(env, wczComputedDone));
+  exports.Set("computedRelease", Napi::Function::New(env, wczComputedRelease));
   exports.Set("verifyFile", Napi::Function::New(env, wczVerifyFile));
   exports.Set("checkNow", Napi::Function::New(env, wczCheckNow));
   exports.Set("verifyStart", Napi::Function::New(env, wczVerifyStart));

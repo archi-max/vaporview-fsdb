@@ -70,7 +70,17 @@ struct WindowInputs {
   std::function<uint32_t(const std::string &)> nonBit;            // != 0: declared with a value type that is not a bit vector
   std::function<std::string(const std::string &, NodeId &)> pickNode;   // the name's node, or why it has none
   std::function<void(const Words &)> forcedRefuse;                // throws Refuse when a word marks a forced input
+  std::function<void(const Words &, const NodeId &)> forcedRefuseAt;   // if set, used instead, with the name's own node (is it such an input, or does it read one)
   std::unordered_map<NodeId, std::string, NodeHash> forcedNode; const std::unordered_map<uint64_t, std::string> *forcedStored = nullptr;
+  CarrierStreams *carriers = nullptr;   // internal carriers read by ID from the dump (direct_stored.h); nullptr: not carried
+  // openMemo (optional): answers kept with the open file across runs (derive_eval.h SharedMemo), read before this run's
+  // own shared answers. The caller adopts the run's answers into it after the run (openMemo->adopt(*run.shm, gen), gen:
+  // the generation of the tables the run used); an answer that met a gap (an ID or instance not read: a round with gaps)
+  // is not taken, the others hold for the open as long as the tables do. Before a run on
+  // other tables (a round that added a dump row for any node id) it calls openMemo->tables(gen), which drops every answer.
+  // It clears it when the open closes and on a lower per-history cap.
+  SharedMemo *openMemo = nullptr;
+  const OwnStreams *own = nullptr;   // the effective rule (derive_eval.h OwnStreams): nodes with a name's own stream take it, over the window
   uint64_t histCap = 0, workerBudget = 2ull << 30; unsigned threads = 1;
   uint64_t keptCap = 0;           // keepRows: the bytes all kept histories of a run may hold together (0 = no bound); a name
                                   // whose history would pass it is refused by name (which names, when several are near the
@@ -90,6 +100,17 @@ struct WindowRun {
   size_t drops = 0;               // memory drops in the last run
   uint64_t rows = 0;              // rows computed in the last run
   std::string leafNote;           // the leaf scan's counts for the phase line
+  // keepWorkers (a caller that runs many windows on one open file, the helper): the workers, with their caches, are kept for
+  // the next run over the same window [t0, t1] with the same thread count, and a leaf stream checked by the leaf scan is not
+  // scanned again (its verdict stays with the open file). Off (a single run, fsdb2side): every run builds its own workers.
+  bool keepWorkers = false;
+  bool redAnyWindow = false;   // test only (the helper's WISP_TEST_COMPUTED_STALE=window): kept workers taken for any window
+  struct Worker { std::unique_ptr<WczStored> ws; std::unique_ptr<DirectStored> ds; std::unique_ptr<WindowSource> win; std::unique_ptr<Eval> e, full; size_t drops = 0; };
+  std::vector<std::unique_ptr<Worker>> kept; uint64_t keptT0 = 0, keptT1 = 0, keptCap = 0; std::unordered_set<uint64_t> scanned; const DirectFile *scannedDf = nullptr;   // scanned: per open file (any window)
+  size_t reused = 0, leafScanned = 0;   // the last run: 1 if it took the kept workers; leaf streams it scanned
+  // the node answers of every run on this open file, shared by the workers (derive_eval.h SharedMemo), by window; half of
+  // the workers' budget (all workers together), the other half for the workers' input caches
+  std::unique_ptr<SharedMemo> shm{new SharedMemo()}; uint64_t shCap = 0, shT0 = 0, shT1 = 0; bool shUsed = false;
   explicit WindowRun(const WindowInputs &i) : in(i) {}
 
   static std::string rowsSha(const Hist &h, uint64_t base) {
@@ -98,24 +119,39 @@ struct WindowRun {
 
   // names over [t0, t1]; out[i] answers names[i]. tag is appended to the phase lines. false: a run error (err set).
   bool run(const std::vector<std::string> &names, uint64_t t0, uint64_t t1, std::vector<WindowAnswer> &out, bool keepRows, const std::string &tag, const PhaseFn &ph) {
-    struct Worker { std::unique_ptr<WczStored> ws; std::unique_ptr<DirectStored> ds; std::unique_ptr<WindowSource> win; std::unique_ptr<Eval> e, full; size_t drops = 0; };
     const WindowInputs &I = in; const unsigned nw = std::max(1u, I.threads); err.clear(); leafNote.clear(); drops = 0;
     if (!I.df && I.storedPath.empty()) { err = "a window run needs the stored-only file or the direct source"; return false; }
     if (I.check && I.storedPath.empty()) { err = "the window check needs the stored-only file"; return false; }
     DirectFile *df = I.df; const uint64_t winT[2] = {t0, t1};
     g_directRows = 0; g_storedCpuNs = 0; g_storedMisses = 0; if (df) { df->touched.clear(); df->deferred = I.leaves; }
-    std::vector<std::unique_ptr<Worker>> workers;
+    std::vector<std::unique_ptr<Worker>> workers; reused = 0; leafScanned = 0;
+    if (scannedDf != df) { scanned.clear(); scannedDf = df; shm->clear(); shUsed = false; }
+    if (shUsed && I.histCap < shCap) shm->clear(); else if (shUsed && I.histCap > shCap) shm->clearRefused();   // as the kept workers below
+    shCap = I.histCap; shm->setBudget(std::max<uint64_t>(1, I.workerBudget / 2 * nw));
+    const uint64_t kT0 = shUsed && redAnyWindow ? shT0 : t0, kT1 = shUsed && redAnyWindow ? shT1 : t1;   // (the test red: answers taken for any window)
+    if (keepWorkers && !I.check && kept.size() == nw && ((keptT0 == t0 && keptT1 == t1) || redAnyWindow)) {
+      workers.swap(kept); reused = 1;
+      for (auto &w : workers) { w->drops = 0;   // the cap of this request: a lower one drops the answers (they may read a history over it)
+        if (I.histCap < keptCap) w->e->dropMemo(); else if (I.histCap > keptCap) w->e->dropRefusedMemo();
+        w->e->histCap = I.histCap; w->e->shT0 = kT0; w->e->shT1 = kT1; w->e->openMemo = I.openMemo; } }
+    else { kept.clear();
     for (unsigned t = 0; t < nw; t++) {
       std::unique_ptr<Worker> w(new Worker);
       if (!I.storedPath.empty()) w->ws.reset(new WczStored(I.storedPath));
       if (df) w->ds.reset(new DirectStored(*df, t0, t1));
       w->win.reset(w->ds ? new WindowSource(*w->ds, t0, t1) : new WindowSource(*w->ws, t0, t1));
       w->e.reset(new Eval(*I.F, *I.G, storedFn(*w->win), *I.sem)); w->e->allow = I.allow; w->e->sem.pwrite_cw = true;
+      w->e->shared = shm.get(); w->e->shW = (int)t; w->e->shT0 = kT0; w->e->shT1 = kT1; w->e->openMemo = I.openMemo;
       if (I.check) { w->full.reset(new Eval(*I.F, *I.G, storedFn(*w->ws), *I.sem)); w->full->allow = I.allow; w->full->sem.pwrite_cw = true; }
       for (Eval *e : {w->e.get(), w->full.get()}) if (e) { e->histCap = I.histCap; e->forcedNode = I.forcedNode; e->forcedStored = I.forcedStored; }
-      workers.push_back(std::move(w)); }
+      if (I.carriers) {   // a carrier's whole stream, cut to the window as every other stored input (WindowSource's cut)
+        w->e->storedId = [c = I.carriers, t0, t1](uint64_t k, std::string &why) -> std::shared_ptr<const Hist> {
+          auto h = c->rows(k, why); if (!h) return h; return std::make_shared<const Hist>(windowCut(*h, t0, t1, true)); };
+        if (w->full) w->full->storedId = [c = I.carriers](uint64_t k, std::string &why) { return c->rows(k, why); }; }
+      if (I.own) { w->e->ownStream = I.own->hook(storedFn(*w->win), true, t0, t1); if (w->full) w->full->ownStream = I.own->hook(storedFn(*w->ws), false, 0, 0); }
+      workers.push_back(std::move(w)); } }
     ph("window-workers", "what\tworkers for this window" + tag);
-    std::string perr; std::mutex perrMu; std::atomic<uint64_t> wrows{0}, kept{0};
+    std::string perr; std::mutex perrMu; std::atomic<uint64_t> wrows{0}, keptB{0};
     auto pfor = [&](size_t n, size_t chunk, const std::function<void(Worker &, size_t)> &fn) {
       std::atomic<size_t> next{0}; std::vector<std::thread> th; std::string startErr;
       for (auto &wp : workers) {
@@ -126,7 +162,7 @@ struct WindowRun {
       }
       for (auto &t : th) t.join();
       if (!startErr.empty()) { std::lock_guard<std::mutex> l(perrMu); perr = startErr; } };
-    auto evalAll = [&]() { out.assign(names.size(), WindowAnswer()); wrows = 0; kept = 0;
+    auto evalAll = [&]() { out.assign(names.size(), WindowAnswer()); wrows = 0; keptB = 0;
       pfor(names.size(), std::max<size_t>(1, names.size() / (nw * 8 + 1)), [&](Worker &w, size_t i) {
         const std::string &nm = names[i]; WindowAnswer &r = out[i];
         try {
@@ -135,22 +171,28 @@ struct WindowRun {
           NodeId nd{0, 0}; { std::string pw = I.pickNode(nm, nd); if (!pw.empty()) throw Refuse(pw); }
           auto ab = I.absent->find(nm); if (ab == I.absent->end()) throw Refuse("no absent var of this name in the converted file");
           const size_t wd = (size_t)std::llabs(ab->second.first - ab->second.second) + 1;
-          Hist h = windowHist(*w.e, nd, wd, winT[0], *I.safe); I.forcedRefuse(w.e->used[nd]);
+          Hist h = windowHist(*w.e, nd, wd, winT[0], *I.safe); if (I.forcedRefuseAt) I.forcedRefuseAt(w.e->used[nd], nd); else I.forcedRefuse(w.e->used[nd]);
           if (keepRows && I.keptCap) { const uint64_t b = h.bytes();
-            if (kept.fetch_add(b) + b > I.keptCap) { kept.fetch_sub(b); throw Refuse("rows over the memory room of this request (" + std::to_string(I.keptCap >> 20) + " MiB for all the names' rows together)"); } }
+            if (keptB.fetch_add(b) + b > I.keptCap) { keptB.fetch_sub(b); throw Refuse("rows over the memory room of this request (" + std::to_string(I.keptCap >> 20) + " MiB for all the names' rows together)"); } }
           r.st = "ok"; r.rows = h.size(); r.sha = rowsSha(h, 0); wrows += h.size();
           if (w.full) { try { Hist c = canon(w.full->hist(nd), wd), cut = windowCut(c, winT[0], winT[1]); r.chk = rowsSha(cut, winT[0]) == r.sha ? "SAME" : "DIFF"; }
             catch (const Refuse &e) { r.chk = std::string("FULL-REFUSED ") + e.what(); } }
           if (keepRows) r.h = std::move(h);
         } catch (const Refuse &e) { r.st = "refused"; r.why = e.what(); }
         catch (const std::bad_alloc &) { r.st = "refused"; r.why = "out of memory computing this name"; }
-        if (w.e->memoBytes + (w.full ? w.full->memoBytes : 0) + w.win->cachedBytes() > I.workerBudget) { w.e->dropMemo(); if (w.full) w.full->dropMemo(); w.win->dropCache(); w.drops++; } });
+        w.e->dropMemo();   // (the answers stay in the shared memo; the evaluator held them for this name only)
+        if ((w.full ? w.full->memoBytes : 0) + w.win->cachedBytes() > I.workerBudget / 2) { if (w.full) w.full->dropMemo(); w.win->dropCache(); w.drops++; } });
     };
     evalAll();
     if (df && df->deferred) {
       ph("window-evaluate-unchecked", "touched\t" + std::to_string(df->touched.size()) + tag);
-      std::string e; df->f->scan(e, (int)nw, &df->touched);
-      if (!e.empty()) { err = "direct scan of " + I.dumpPath + ": " + e; return false; }
+      std::string e;
+      if (keepWorkers) {   // only the leaf streams not checked by an earlier run of these workers
+        std::unordered_set<uint64_t> fresh; for (auto id : df->touched) if (!scanned.count(id)) fresh.insert(id);
+        leafScanned = fresh.size(); if (!fresh.empty()) df->f->scan(e, (int)nw, &fresh);
+        if (e.empty()) scanned.insert(fresh.begin(), fresh.end()); }
+      else { leafScanned = df->touched.size(); df->f->scan(e, (int)nw, &df->touched); }
+      if (!e.empty()) { scanned.clear(); shm->clear(); shUsed = false; err = "direct scan of " + I.dumpPath + ": " + e; return false; }
       size_t nref = 0; for (auto id : df->touched) { std::string why, e2; if (!df->f->stream_refusal(id, why, e2) || !why.empty()) nref++; }
       // test build only (RUN_PLAN_TEST_HOOKS; the shipped binary does not read these): WISP_TEST_DIRECT_RECHECK takes the
       // re-evaluation path with no refused input; WISP_TEST_DIRECT_NO_RECHECK is the red (keeps the unchecked answers)
@@ -160,11 +202,12 @@ struct WindowRun {
       if ((nref || force) && !red) {   // a read stream is refused: evaluate again, each read checked first (the refusal reaches its names)
         df->deferred = false;
         for (auto &wp : workers) { wp->e->dropMemo(); if (wp->full) wp->full->dropMemo(); wp->win->dropCache(); }
-        evalAll(); leafNote += "\trechecked\t1"; }
+        shm->clear(); evalAll(); leafNote += "\trechecked\t1"; }
     }
-    if (!perr.empty()) { err = perr; return false; }
     for (auto &wp : workers) drops += wp->drops;
-    rows = wrows.load();
+    if (!perr.empty()) { scanned.clear(); shm->clear(); shUsed = false; err = perr; return false; }   // a failed run keeps nothing for the next one
+    if (keepWorkers && !I.check) { kept.swap(workers); keptT0 = t0; keptT1 = t1; keptCap = I.histCap; }
+    rows = wrows.load(); shUsed = true; shT0 = kT0; shT1 = kT1;
     return true;
   }
 };

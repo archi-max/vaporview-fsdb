@@ -14,6 +14,7 @@ namespace dblk {
 struct Node {
   enum Kind { ARG, LIT, CONST, UN, BIN, BSEL, PSEL, PWRITE, CONCAT } kind;
   uint32_t v = 0;                 // ARG index | LIT bit | CONST pool index | UN/BIN op byte | CONCAT repeat
+  bool num = false;               // CONCAT: its op-table entry's leading tag is 0xc0 (a vector entry with the numbered-constant flag)
   std::vector<std::unique_ptr<Node>> kids;
 };
 using NodeP = std::unique_ptr<Node>;

@@ -4,6 +4,7 @@
 # Basis: every instruction of derive_eval.h is applied per merge time (merge, apply, multi, the program interpreter) and
 # keeps no state across times. A word that is not listed here is refused by name in a window (not window-safe: <word>).
 # A new proven word is added here only with a window identity test (window = the whole-history values cut to the window).
+# Entries from 2026-11-28 on (ROOT, ROOT_O, ROOT_W, ROOT_CAT) are admitted on the by-name corpus result: 0 DIFF over every name that exercises the word on all referenced designs.
 COPY
 u95
 bsel
@@ -42,8 +43,9 @@ M_GT
 LOGOR
 SUBTRACT
 LIT
-TEMPLATE_BY_WIDTH
 OCONST
+PCONST
+PCONSTW
 M_GE
 M_LE
 SM_LT
@@ -55,6 +57,17 @@ SASHIFT_R
 RESOLVE
 RESOLVE_WOR
 RESOLVE_WAND
+Q2
 Q3
 ub9
 CONCAT_POS_pos
+# per-time rules (no state across times): b86 one-bit XNOR, u81 buffer, u94 fixed width
+b86
+u81
+u94
+CONST_NZ
+ARGNUM
+ROOT
+ROOT_O
+ROOT_W
+ROOT_CAT

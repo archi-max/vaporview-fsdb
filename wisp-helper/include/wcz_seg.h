@@ -35,10 +35,12 @@ enum { WRITER_CONVERTER = 1, WRITER_STREAM = 2 };
 // Header feature bits this reader implements, per class (SPEC §II.11): compat bit 1, absent-var reasons (vrsn).
 // (compat bit 0, NETW, is evaluated by the expansion tools, not by this reader.)
 enum { COMPAT_NETW = 1, COMPAT_VRSN = 2, COMPAT_CHLD = 4, COMPAT_MSUM = 8, COMPAT_IXPS = 16 };
+// compat bit 5: the file may hold an assertion records segment (type 13, OPTIONAL; read by wcz_asrt.h)
+enum { COMPAT_ASRT = 32 };
 // INDEX page sums (segment type 12, compat bit 4): an OPTIONAL segment before SEGNB with an xxh64 per 64 KiB page of the INDEX
 // body from SigX on: u32 page_shift (16), u32 n_pages, u64 from (= 24 + 40 x n_segments), u64 page_xxh64[n_pages]
 enum { SEG_IXPS = 12 };  // (11 is NETW, SPEC §II.13; 12 is the first type SPEC §II.3.2 leaves unknown)
-static const uint32_t KNOWN_INCOMPAT = 0; static const uint16_t KNOWN_RO_COMPAT = 0, KNOWN_COMPAT = COMPAT_VRSN | COMPAT_CHLD | COMPAT_MSUM | COMPAT_IXPS;
+static const uint32_t KNOWN_INCOMPAT = 0; static const uint16_t KNOWN_RO_COMPAT = 0, KNOWN_COMPAT = COMPAT_VRSN | COMPAT_CHLD | COMPAT_MSUM | COMPAT_IXPS | COMPAT_ASRT;
 enum { TAG_STRS = 0x53525453, TAG_SCOP = 0x504F4353, TAG_VARS = 0x53524156, TAG_SIGD = 0x44474953, TAG_ENUM = 0x4D554E45, TAG_EMEM = 0x4D454D45 };
 // Ancillary META section 'vrsn' (SPEC §II.4.7): why a declared var has no values. 16 B per entry.
 enum { TAG_VRSN = 0x6E737276 };
@@ -83,10 +85,11 @@ struct EnumMem { uint32_t name; uint64_t value; };
 // Appendix C reason codes (SPEC §II.4.7). nullptr for a reserved or private code (shown as "code N").
 enum { VR_UNSPECIFIED = 0, VR_NOT_IN_SOURCE = 1, VR_PORT_COPY_NOT_LINKED = 2, VR_UNSUPPORTED_ENCODING = 3, VR_TYPE_NOT_CAPTURED = 4,
        VR_TYPE_NOT_STORABLE = 5, VR_OVER_LIMIT = 6, VR_REFUSED = 7 };
+// code 8: the var's history is in the assertion records segment (wcz_asrt.h)
 static inline const char *reasonCodeName(uint16_t c) {
-  static const char *n[8] = {"unspecified", "not-in-source", "port-copy-not-linked", "unsupported-encoding", "type-not-captured",
-                             "type-not-storable", "over-limit", "refused"};
-  return c < 8 ? n[c] : nullptr;
+  static const char *n[9] = {"unspecified", "not-in-source", "port-copy-not-linked", "unsupported-encoding", "type-not-captured",
+                             "type-not-storable", "over-limit", "refused", "assertion-records"};
+  return c < 9 ? n[c] : nullptr;
 }
 // A var's absent/unsupported reason (SPEC §II.4.7): code (Appendix C) and an optional string index (or NONE32).
 struct VarReason { uint32_t var; uint16_t code; uint32_t text; };
@@ -600,6 +603,7 @@ class SegReader {
   // and follow() then fail with it. Unlike a torn or corrupt segment, this does not end the file there.
   const std::string &unsupported() const { return fatal_; }
   const std::vector<SegInfo> &segments() const { return segs_; }
+  const uint8_t *image() const { return m_; }  // the image open() was given (segment bodies are read from it)
   uint32_t nSignals() const { return (uint32_t)dict_.sigs.size(); }
   // with compat bit 4 and a usable page sum segment, open checks the INDEX head
   // (counts, every SegX against its segment's frame), BlkX and DoffX, and each signal's SigX on first use (sxCheck).

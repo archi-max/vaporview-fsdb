@@ -130,13 +130,17 @@ for T in $TARGETS; do
   say "target $T"
   rm -rf "${HERE:?}/bin"
   NATIVE=()
-  case "$T" in
+  # 0.1.3 "all": ONE VSIX, no --target, every helper (linux-x64, linux-arm64, darwin-arm64, darwin-x64): VS Code
+  # copies the same VSIX to a Remote-SSH host, and locate.ts picks bin/<process.platform>-<process.arch>/ at run time
+  PARTS=$T; [ "$T" = all ] && PARTS="linux-x64 linux-arm64 universal"
+  for TP in $PARTS; do
+  case "$TP" in
     linux-x64|linux-arm64)
       A=${T#linux-}
-      H=$(helper_dir "$T") || exit 5
-      mkdir -p "bin/$T"
-      install -m 0755 "$H/wisp-helper" "bin/$T/wisp-helper"
-      cp "$H/wisp-helper.buildinfo" "bin/$T/"
+      H=$(helper_dir "$TP") || exit 5
+      mkdir -p "bin/$TP"
+      install -m 0755 "$H/wisp-helper" "bin/$TP/wisp-helper"
+      cp "$H/wisp-helper.buildinfo" "bin/$TP/"
       NATIVE+=(--native "wisp-helper (wisp-helper/ in the source repository, $(sed -n 's/^build-id: /build-id /p' "$H/wisp-helper.buildinfo"))|MIT|$H/licences/LICENSE;$H/licences/NOTICE;$H/licences/helper_NOTICE")
       NATIVE+=(--native "zstd decompressor 1.5.7 (in wisp-helper)|BSD-3-Clause|$H/licences/helper_lib_third_party_zstd_LICENSE")
       ZLIB_LIC="$CACHE/zlib-LICENSE"
@@ -144,13 +148,13 @@ for T in $TARGETS; do
       NATIVE+=(--native "zlib 1.3.1 (static, in wisp-helper)|Zlib|$ZLIB_LIC|https://zlib.net")
       ZIGLIB="$(dirname "$(readlink -f "$(command -v zig || echo "$HOME/.local/bin/zig")")")/lib"
       NATIVE+=(--native "LLVM libc++, libc++abi, libunwind (static, in the native programs; zig $(zig version 2>/dev/null || echo 0.16.0))|Apache-2.0 WITH LLVM-exception|$ZIGLIB/libcxx/LICENSE.TXT|https://llvm.org")
-      if [ $SVM = 1 ] && [ "$T" = linux-x64 ]; then
+      if [ $SVM = 1 ] && [ "$TP" = linux-x64 ]; then
         S=$(svmodel_x64) || exit 5
-        mkdir -p "bin/$T/sv-model"; cp -R "$S"/. "bin/$T/sv-model/"
-        chmod 0755 bin/$T/sv-model/*/cmux-sv-model bin/$T/sv-model/*/sv-model.sh
+        mkdir -p "bin/$TP/sv-model"; cp -R "$S"/. "bin/$TP/sv-model/"
+        chmod 0755 bin/$TP/sv-model/*/cmux-sv-model bin/$TP/sv-model/*/sv-model.sh
         svmodel_notices "$(ls -d "$S"/*/licences)" "linux-x64"
       fi
-      TFLAG=(--target "$T") ;;
+      TFLAG=(--target "$TP") ;;
     universal)
       TFLAG=()
       # macOS prebuilt sv-model (no first-use build on a Mac); Windows has none (driver tracing says it is not supported yet)
@@ -170,8 +174,16 @@ for T in $TARGETS; do
           NATIVE+=(--native "zstd decompressor 1.5.7 (in wisp-helper for macOS)|BSD-3-Clause|$H/licences/helper_lib_third_party_zstd_LICENSE")
         fi
       elif [ $SVM = 1 ]; then echo "NOTE: not on a Mac: the universal VSIX has no macOS sv-model (first-use build there)"; fi ;;
-    *) TFLAG=(--target "$T") ;;
+    *) TFLAG=(--target "$TP") ;;
   esac
+  done
+  if [ "$T" = all ]; then TFLAG=()
+    # the linux-x64 and linux-arm64 helpers name the same sources and licences once
+    U=(); i=0; while [ $i -lt ${#NATIVE[@]} ]; do n="${NATIVE[$((i+1))]}"; dup=0
+      j=1; while [ $j -lt ${#U[@]} ]; do [ "${U[$j]}" = "$n" ] && dup=1; j=$((j+2)); done
+      [ $dup = 1 ] || U+=(--native "$n"); i=$((i+2)); done
+    NATIVE=(${U[@]+"${U[@]}"})
+  fi
   { echo "$NAME $VERSION ($T)"; echo "commit: $HEAD_SHA"; echo "uncommitted changes: $DIRTY files";
     echo "wellen wasm SHA-1: $(shasum "$WASM" | cut -d' ' -f1)"
     for b in bin/*/wisp-helper.buildinfo; do [ -f "$b" ] && sed "s#^#wisp-helper $(basename "$(dirname "$b")") #" "$b"; done
@@ -179,7 +191,7 @@ for T in $TARGETS; do
     echo "packaged: $(date -u +%Y-%m-%dT%H:%MZ) with @vscode/vsce $VSCE_VERSION"
     [ -z "${BUILD_LABEL:-}" ] || echo "label: $BUILD_LABEL"; } > BUILD-INFO.txt
   node tools/gen-notices.mjs --meta "$META" --out THIRD-PARTY-NOTICES.txt ${NATIVE[@]+"${NATIVE[@]}"}
-  F="$OUT/$NAME-$VERSION-$T.vsix"
+  F="$OUT/$NAME-$VERSION-$T.vsix"; [ "$T" = all ] && F="$OUT/$NAME-$VERSION.vsix"
   rm -f "$F"
   # vscode-port: README images stay relative, so the details page loads them from the installed
   # extension (the repository is private; rewritten github.com/raw links would not load)

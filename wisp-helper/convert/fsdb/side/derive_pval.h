@@ -112,6 +112,10 @@ inline uint64_t field(const uint64_t *p, size_t nw, size_t lo, size_t n) { uint6
 
 // ---- class Hist planes (text order: text position q is bit q & 7 of byte q >> 3; pl = (w + 7) / 8 bytes per plane)
 inline void pvFromPlanes(PV &v, size_t w, const uint8_t *p) {
+  if (w && w <= 64) {   // one word: the same bits as the loop below (rev64(x << (64 - w)) == rev64(x) >> (64 - w)), no partial loads
+    const size_t pl = (w + 7) / 8; uint64_t x = 0, y = 0; memcpy(&x, p, pl); memcpy(&y, p + pl, pl); v.resize(w);
+    const unsigned sh = (unsigned)(64 - w); v.A()[0] = pvd::rev64(x) >> sh; v.B()[0] = pvd::rev64(y) >> sh; return;
+  }
   v.resize(w); const size_t pl = (w + 7) / 8, n = v.nw(); uint64_t *a = v.A(), *b = v.B();
   for (size_t k = 0; k < n; k++) {   // numeric word k = text positions [w - 64k - 64, w - 64k), reversed
     const long long s = (long long)w - 64 * (long long)k - 64;
@@ -120,6 +124,10 @@ inline void pvFromPlanes(PV &v, size_t w, const uint8_t *p) {
   v.trim();
 }
 inline void pvToPlanes(const PV &v, uint8_t *p) {   // p: 2 * ((w + 7) / 8) bytes
+  if (v.width() && v.width() <= 64) {   // one word: the same bytes as the loop below
+    const size_t w = v.width(), pl = (w + 7) / 8; const unsigned sh = (unsigned)(64 - w);
+    const uint64_t x = pvd::rev64(v.A()[0] << sh), y = pvd::rev64(v.B()[0] << sh); memcpy(p, &x, pl); memcpy(p + pl, &y, pl); return;
+  }
   const size_t w = v.width(), pl = (w + 7) / 8, n = v.nw(), tw = (w + 63) / 64;
   for (int pln = 0; pln < 2; pln++) {
     const uint64_t *src = pln ? v.B() : v.A(); uint8_t *dst = p + pln * pl;
@@ -211,6 +219,16 @@ inline PV l_eq(const PV &x, const PV &y) {
   return one(known(x) && known(y) ? '1' : 'x');
 }
 inline PV c_eq(const PV &x, const PV &y) { return one(x == y ? '1' : '0'); }
+// casez equality (CASEZ_EQU): a bit that is z in either operand is not compared. Over the compared bits: a known bit that
+// differs gives 0; else an x in either operand gives x; else 1.
+inline PV casez_eq(const PV &x, const PV &y) {
+  Zip z(x, y); const size_t n = PV::words(z.n); bool anyx = false;
+  for (size_t k = 0; k < n; k++) { const uint64_t a1 = z.pa->A()[k], b1 = z.pa->B()[k], a2 = z.pb->A()[k], b2 = z.pb->B()[k];
+    const uint64_t cmp = ~((a1 & b1) | (a2 & b2));   // not z in either operand
+    if ((a1 ^ a2) & ~b1 & ~b2 & cmp) return one('0');
+    if ((b1 | b2) & cmp) anyx = true; }
+  return one(anyx ? 'x' : '1');
+}
 inline char truth(const PV &v) {
   const size_t n = v.nw(); bool all0 = true;
   for (size_t k = 0; k < n; k++) { const uint64_t a = v.A()[k], b = v.B()[k]; if (a & ~b) return '1'; if (b) all0 = false; }

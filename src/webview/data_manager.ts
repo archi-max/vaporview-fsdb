@@ -154,6 +154,22 @@ export class WaveformDataManager {
 
   public summarySignals = new Set<SignalId>(); // vscode-port: whole loads shown as a summary, not exact
 
+  // vscode-port: the helper's whole-file check refused this signal after its values were shown (signalRefused):
+  // its values are dropped and every row of it says "no value (reason)" (like the refused whole load above).
+  refuseSignal(signalId: SignalId, reason: string) {
+    if (this.valueChangeDataTemp[signalId]) {this.receiveSignal(signalId); this.clearTempWaveformData(signalId);}
+    delete this.valueChangeData[signalId];
+    this.summarySignals.delete(signalId);
+    for (const rowId of viewerState.displayedSignalsFlat) {
+      const item = rowHandler.rowItems[rowId];
+      if (!(item instanceof NetlistVariable) || item.signalId !== signalId) {continue;}
+      item.noValue = reason;
+      labelsPanel.valueAtMarker[rowId] = [];
+      events.redrawVariable(rowId);
+    }
+    labelsPanel.renderLabelsPanels();
+  }
+
   updateWaveformChunk(message: ValueChangeDataChunk) {
 
     const signalId = message.signalId;
